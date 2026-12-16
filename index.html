@@ -1,0 +1,195 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Block Studio · Product annotations</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f5f0;color:#202e2a;font:15px Inter,Arial,sans-serif}header,main{max-width:1390px;margin:auto;padding:24px 5vw}header{display:flex;align-items:center;gap:12px;border-bottom:1px solid #ccd4cc}header strong{font:600 22px Georgia}header a{margin-left:auto;color:#35574c}header i{background:#186b52;color:white;padding:6px 9px;font:700 18px monospace;border-radius:6px}h1{font:normal clamp(36px,5vw,65px) Georgia;margin:18px 0 12px;letter-spacing:-.05em}p,small{color:#52645c}button,.action{background:#135a46;color:white;border:1px solid #135a46;border-radius:6px;padding:10px 15px;font:inherit;cursor:pointer;display:inline-block;text-decoration:none}button.secondary,.secondary{color:#24473a;border-color:#bbc8bf;background:white}button:disabled{opacity:.5;cursor:default}#drop{margin:24px 0;background:#e9efe6;border:1px dashed #849e8e;border-radius:12px;padding:28px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}#drop b{font:normal 23px Georgia}#drop small{display:block;margin:6px 0}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.panel{border:1px solid #ccd4cc;border-radius:12px;background:white;padding:18px;min-width:0}.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(265px,32%);gap:16px}h2{font:normal 24px Georgia;margin:0 0 12px}select{max-width:100%;padding:7px;background:white;border:1px solid #bac7bf;border-radius:5px}.bar{margin-bottom:14px;justify-content:space-between}canvas{width:100%;height:auto;display:block;touch-action:pan-y}.drawing{touch-action:none;cursor:crosshair}.canvaswrap{padding:12px;background:#edece7;border-radius:6px}.block{padding:9px 0;border-top:1px solid #e2e7e2}.block small{display:block;margin-top:5px;overflow-wrap:anywhere}#list{max-height:76vh;overflow:auto}#list button{padding:5px 8px}.active{background:#eff6ef}#status{min-height:20px}#errors{white-space:pre-wrap;color:#933e27}input[type=file],[hidden]{display:none!important}button:focus-visible,a:focus-visible{outline:3px solid #d8a04d}@media(max-width:760px){.grid{grid-template-columns:1fr}main{padding:16px}#drop{padding:18px}}
+</style>
+<header><i aria-hidden="true">▦</i><strong>Block Studio</strong><a href="/source" download>Download pipeline</a></header>
+<main><h1>Product annotations</h1><p>PaddleOCR reads the label. Qwen groups the text and symbols into blocks on the original photograph.</p>
+<section id="drop"><div><b>Upload product images</b><small>Drop images here or select a dataset folder. JPEG, PNG and WebP.</small></div><div class="row"><select id="processingMode" aria-label="Annotation mode"><option value="vision">OCR + vision model</option><option value="layout">OCR + layout rules (faster)</option></select><button id="choose" disabled>Select images</button><button disabled id="folderBtn" class="secondary">Select folder</button></div><input type="file" id="files" multiple accept="image/jpeg,image/png,image/webp"><input type="file" id="folder" webkitdirectory multiple></section>
+<p role="status" id="status"></p><div id="batchControls" class="row" hidden><label for="batches">Review batch</label><select id="batches"><option value="">All workspace images</option></select></div><p id="jobs" role="status"></p><p id="learning" role="status"></p><button id="applyFeedback" class="secondary" hidden>Apply saved corrections to unreviewed images</button> <button id="folderExport" hidden>Download 76-image folder JSON</button> <span id="examples" class="row" hidden></span> <button id="regroup" hidden>Regroup existing images</button><div id="errors" role="alert"></div>
+<section id="review" hidden><div class="row bar"><select id="images" aria-label="Current image"></select><a id="download" class="action" href="/export">Download annotations JSON</a></div>
+<div class="grid" id="editor"><div class="panel"><div class="row bar"><h2>Image review</h2><button id="overlay" class="secondary">Hide boxes</button></div><div class="canvaswrap"><canvas id="canvas" aria-label="Original image with numbered block outlines"></canvas></div></div>
+<div class="panel"><h2 id="count">Blocks</h2><div class="row"><button class="secondary" id="add">Draw block</button><button id="save" disabled>Save edits</button></div><p id="hint">Select a box to review its label and boundaries.</p><div id="list"></div></div></div></section></main>
+<script>
+const $=id=>document.getElementById(id);
+const itemIndex=new Map(), imageOptions=new Map(), batchOptions=new Set();
+let activeBatch="";
+function inBatch(item){return !activeBatch||item.batch===activeBatch}
+function ready(item){return !item.state||item.state==="ready"}
+let items=[],labels=[],current,picture,selected=-1,mode=null,anchor=null,drag=null,show=true,dirty=false,busy=false;
+function exportReady(){return !dirty&&items.some(o=>inBatch(o)&&ready(o))}
+function changed(value=true){dirty=value;$('save').disabled=!value;$('download').hidden=!exportReady()}
+function notify(s){$('status').textContent=s}
+let workspaceKey;
+async function initialize(){
+ let saved;
+ try{saved=localStorage.getItem('block-studio-workspace')}catch{}
+ if(/^[a-f0-9]{32}$/.test(saved||'')) workspaceKey=saved;
+ else {
+  const res=await fetch('/session',{method:'POST',cache:'no-store'});
+  if(!res.ok)throw Error('Workspace could not start. Refresh to retry.');
+  workspaceKey=(await res.json()).key;
+  try{localStorage.setItem('block-studio-workspace',workspaceKey)}catch{}
+ }
+}
+function scoped(url,opts={}){return fetch(url,{...opts,headers:{...opts.headers,'X-Block-Workspace':workspaceKey}})}
+async function request(url,opts){const r=await scoped(url,opts);if(!r.ok){let msg;try{msg=(await r.json()).detail}catch{}throw Error(typeof msg==='string'?msg:'Request failed ('+r.status+')')}return r.json()}
+function paint(){
+ const c=$('canvas'),g=c.getContext('2d');if(!picture)return;
+ g.drawImage(picture,0,0,c.width,c.height);if(!show)return;
+ current.blocks.forEach((b,i)=>{const [x,y,r,d]=b.box,size=Math.max(11,c.width/65);g.strokeStyle=i===selected?'#e66a26':'#007e74';g.fillStyle=g.strokeStyle;g.lineWidth=Math.max(2,size/6);g.strokeRect(x,y,r-x,d-y);g.font='bold '+size+'px Arial';const width=g.measureText(i+1).width+6,left=x>=width+2?x-width-2:x,top=left===x?Math.max(0,y-size-4):y;g.fillRect(left,top,width,size+4);g.fillStyle='white';g.fillText(i+1,left+3,top+size)});
+ if(drag){g.strokeStyle='#e66a26';g.strokeRect(anchor[0],anchor[1],drag[0]-anchor[0],drag[1]-anchor[1])}
+}
+function btn(text,fn){const b=document.createElement('button');b.className='secondary';b.textContent=text;b.onclick=fn;return b}
+function drawing(value){mode=value;drag=anchor=null;$('canvas').classList.toggle('drawing',value!==null);$('hint').textContent=value===null?'Select a box to review its label and boundaries.':'Drag from one corner of the block to the opposite corner.';if(value!==null){show=true;$('overlay').textContent='Hide boxes'}}
+function blocks(){
+ $('count').textContent='Blocks ('+current.blocks.length+')';$('list').replaceChildren();
+ current.blocks.forEach((b,i)=>{const row=document.createElement('div'),line=document.createElement('div'),s=document.createElement('select'),t=document.createElement('small');row.className='block'+(i===selected?' active':'');line.className='row';s.ariaLabel='Category for block '+(i+1);labels.forEach(l=>s.add(new Option(l,l)));s.value=b.label;s.onchange=()=>{b.label=s.value;selected=i;changed();blocks()};line.append(btn(String(i+1),()=>{selected=i;blocks()}),s);if(selected===i){line.append(btn('Redraw',()=>drawing(i)),btn('Remove',()=>{current.blocks.splice(i,1);selected=-1;drawing(null);changed();blocks()}))}t.textContent=b.text;row.append(line,t);$('list').append(row)});paint()
+}
+let displayVersion=0, loadingImage=false;
+async function display(item){
+ if(!item||!inBatch(item))return;
+ const version=++displayVersion;
+ loadingImage=true;$('editor').inert=true;
+ try{
+  const [detail,res]=await Promise.all([request('/item/'+item.id),scoped('/image/'+item.id)]);
+  if(!res.ok)throw Error('Image preview could not load');
+  const pic=new Image(),url=URL.createObjectURL(await res.blob());
+  try{pic.src=url;await pic.decode()}finally{URL.revokeObjectURL(url)}
+  if(version!==displayVersion||!inBatch(item))return;
+  current={...item,...detail};picture=pic;selected=-1;drawing(null);
+  $('canvas').width=current.width;$('canvas').height=current.height;
+  $('images').value=current.id;$('review').hidden=false;$('editor').dataset.imageName=current.name;
+  changed(false);blocks()
+ }finally{
+  if(version===displayVersion){loadingImage=false;$('editor').inert=false}
+ }
+}
+function addBatch(id,name){
+ if(!id||batchOptions.has(id))return;
+ batchOptions.add(id);
+ $('batches').add(new Option(name,id));$('batchControls').hidden=false;
+}
+function append(item){
+ addBatch(item.batch,item.batchName);
+ if(itemIndex.has(item.id))return;
+ const option=new Option(item.name,item.id);option.hidden=!inBatch(item);
+ itemIndex.set(item.id,items.length);imageOptions.set(item.id,option);items.push(item);$('images').add(option)
+}
+async function save(){
+ if(!dirty)return;
+ const response=await request('/blocks/'+current.id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(current.blocks)});
+ changed(false);notify(response.feedbackCount?'Edits saved. Matching corrections will inform future annotations.':'Edits saved.')
+}
+async function chooseBatch(id){
+ await save();
+ activeBatch=id;$('batches').value=id;
+ try{localStorage.setItem('block-studio-current-batch-'+workspaceKey,id)}catch{}
+ ++displayVersion;loadingImage=false;$('editor').inert=false;
+ current=null;picture=null;$('review').hidden=true;
+ for(const item of items)imageOptions.get(item.id).hidden=!inBatch(item);
+ const first=items.find(item=>inBatch(item)&&ready(item));
+ if(first)await display(first);
+}
+$('batches').onchange=()=>chooseBatch($('batches').value).then(refreshJobs).catch(e=>{
+ $('batches').value=activeBatch;notify(e.message)
+});
+$('save').onclick=()=>save().catch(e=>notify(e.message));
+$('images').onchange=async()=>{const id=$('images').value;try{await save();await display(items.find(i=>i.id===id))}catch(e){$('images').value=current.id;notify(e.message)}};
+$('overlay').onclick=()=>{drawing(null);show=!show;$('overlay').textContent=show?'Hide boxes':'Show boxes';paint()};
+$('add').onclick=()=>drawing('new');
+const c=$('canvas');
+function pos(e){const r=c.getBoundingClientRect();return [Math.max(0,Math.min(c.width,Math.round((e.clientX-r.left)*c.width/r.width))),Math.max(0,Math.min(c.height,Math.round((e.clientY-r.top)*c.height/r.height)))]}
+c.onpointerdown=e=>{const [x,y]=pos(e);if(mode!==null){anchor=[x,y];c.setPointerCapture(e.pointerId)}else if(show){selected=current.blocks.findIndex(({box:[a,b,r,d]})=>x>=a&&x<=r&&y>=b&&y<=d);blocks();$('list').querySelector('.active')?.scrollIntoView({block:'nearest'})}};
+c.onpointermove=e=>{if(anchor){drag=pos(e);paint()}};
+c.onpointercancel=()=>{drawing(null);paint()};
+c.onpointerup=e=>{if(!anchor)return;const [x,y]=pos(e),[a,b]=anchor,box=[Math.min(a,x),Math.min(b,y),Math.max(a,x),Math.max(b,y)];if(x!==a&&y!==b){if(mode==='new'){selected=current.blocks.length;current.blocks.push({label:'Other text',text:'',box})}else{current.blocks[mode].box=box}changed()}drawing(null);blocks()};
+async function upload(input){
+ if(busy||!labels.length)return;const batch=Array.from(input).filter(f=>/\.(jpe?g|png|webp)$/i.test(f.name));if(!batch.length){notify('Choose JPEG, PNG or WebP images.');return}
+ busy=true;$('choose').disabled=$('folderBtn').disabled=true;$('errors').textContent='';$('download').hidden=true;let ok=0;
+ const mode=$('processingMode').value;
+ const folderName=batch[0].webkitRelativePath?.split('/')[0];
+ const id=folderName?crypto.randomUUID().replaceAll('-',''):'';
+ const folderQuery=id?'&batch='+id+'&batch_name='+encodeURIComponent(folderName):'';
+ try{await save();if(id){addBatch(id,folderName);await chooseBatch(id)}else if(activeBatch)await chooseBatch('');
+ for(const [i,f] of batch.entries()){notify('Uploading '+(i+1)+' of '+batch.length+' · '+f.name);try{const item=await request('/upload?background=true&mode='+encodeURIComponent(mode)+'&name='+encodeURIComponent(f.webkitRelativePath||f.name)+folderQuery,{method:'POST',body:f});append(item);ok++}catch(e){$('errors').textContent+=f.name+' — '+e.message+'\n'}}notify(ok+' of '+batch.length+' images uploaded'+(folderName?' to '+folderName:'')+'.')}finally{busy=false;$('choose').disabled=$('folderBtn').disabled=false;$('download').hidden=!exportReady();$('files').value=$('folder').value=''}
+}
+$('choose').onclick=()=>$('files').click();$('folderBtn').onclick=()=>$('folder').click();for(const id of ['files','folder'])$(id).onchange=e=>upload(e.target.files).catch(e=>notify(e.message));$('drop').ondragover=e=>e.preventDefault();$('drop').ondrop=e=>{e.preventDefault();upload(e.dataTransfer.files).catch(e=>notify(e.message))};
+window.onbeforeunload=e=>{if(dirty||busy){e.preventDefault();e.returnValue=''}};
+let exporting=false;
+$('download').onclick=async e=>{
+ e.preventDefault();
+ if(exporting)return;
+ exporting=true;
+ try{
+ const {ticket}=await request('/export-jobs'+(activeBatch?'?batch='+activeBatch:''),{method:'POST'});
+ notify('Preparing JSON for completed images…');
+ for(;;){
+  const {state,count}=await request('/export-jobs/'+ticket);
+  if(state==='failed')throw Error('JSON preparation failed. Try again.');
+  if(state==='ready'){
+   const link=document.createElement('a');link.href='/download/'+ticket;link.download='';link.click();
+   notify('JSON ready with '+count+' images.');break;
+  }
+  await new Promise(resolve=>setTimeout(resolve,2500));
+ }
+ }catch(err){notify(err.message)}finally{exporting=false}
+};
+let refreshing=false;
+async function refreshJobs(){
+ if(refreshing||!labels.length)return;
+ refreshing=true;
+ try{
+ const {items:rows,folderExport,feedbackCount,feedbackJob}=await request('/list?summary=true');
+ $('folderExport').hidden=!folderExport;
+ const examples=$('examples');examples.hidden=!folderExport;
+ if(folderExport&&!examples.children.length){
+  for(const [suffix,title] of [['246','MenoSerene'],['250','Mulier Sensual'],['265','Royal Jelly'],['306','Corrected ingredients'],['322','Sinex'],['321','Single ingredients box'],['288','Corrected nutrition table']]){
+   const item=rows.find(row=>row.name==='01/Amazon_'+suffix+'.jpg');
+   if(item)examples.append(btn(title,async()=>{try{if(activeBatch)await chooseBatch('');await save();await display(items.find(row=>row.id===item.id))}catch(err){notify(err.message)}}));
+  }
+ }
+ let pending=0,failed=0,ready=0,legacy=0;
+ for(const item of rows){
+  append(item);
+  const pos=itemIndex.get(item.id),old=items[pos];items[pos]=item;
+  if(!inBatch(item))continue;
+  const running=['queued','processing'].includes(item.state);
+  const option=imageOptions.get(item.id);
+  option.disabled=running||item.state==='failed';
+  const name=item.name+(running?' · '+item.state:'');
+  if(option.textContent!==name)option.textContent=name;
+  if(running)pending++;else if(item.state==='failed')failed++;else ready++;
+  if(!item.engine&&!running)legacy++;
+  if(current?.id===item.id&&running){$('review').hidden=true;current=null}
+  if(!dirty&&!loadingImage&&!running&&item.state!=='failed'&&(!current||(current.id===item.id&&(old.state!==item.state||old.revision!==item.revision))))await display(item);
+ }
+ $('jobs').textContent=rows.some(inBatch)?ready+' ready · '+pending+' queued or processing'+(failed?' · '+failed+' failed. '+rows.filter(o=>inBatch(o)&&o.state==='failed').slice(0,2).map(o=>o.name+' — '+o.error).join(' / '):''):'';
+ $('regroup').hidden=!(legacy||failed);$('regroup').textContent=failed?'Retry failed and regroup older images':'Regroup existing images';
+ const learned=rows.filter(row=>row.learnedCorrections>0&&!row.reviewed).length;
+ $('learning').textContent=feedbackCount ? feedbackCount+' saved correction examples · '+learned+' automatic matches'+
+  (feedbackJob?.state==='queued'?' · Applying saved corrections…':feedbackJob?.state==='ready'?' · '+feedbackJob.changed+' images updated in the last pass':feedbackJob?.state==='failed'?' · The last pass stopped before completion':'') : '';
+ $('applyFeedback').hidden=!feedbackCount;
+ $('applyFeedback').disabled=feedbackJob?.state==='queued';
+ $('download').textContent=pending||failed?'Download completed annotations':activeBatch?'Download folder JSON':'Download annotations JSON';
+ $('download').hidden=!exportReady();
+ }finally{refreshing=false}
+}
+$('applyFeedback').onclick=async()=>{try{await save();await request('/apply-feedback',{method:'POST'});await refreshJobs()}catch(e){notify(e.message)}};
+$('regroup').onclick=async()=>{try{await save();await request('/regroup',{method:'POST'});await refreshJobs()}catch(e){notify(e.message)}};
+$('folderExport').onclick=async()=>{
+ try {
+  notify('Preparing folder JSON…');
+  const res=await scoped('/folder-export');
+  if(!res.ok) throw Error('The folder export is still being prepared.');
+  const url=URL.createObjectURL(await res.blob()),a=document.createElement('a');
+  a.href=url;a.download='annotated-folder.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),60000);
+  notify('Folder JSON downloaded.');
+ } catch(err){notify(err.message)}
+};
+(async()=>{await initialize();const data=await request('/list?summary=true');labels=data.labels;
+ for(const item of data.items)append(item);
+ let savedBatch;
+ try{savedBatch=localStorage.getItem('block-studio-current-batch-'+workspaceKey)}catch{}
+ if(batchOptions.has(savedBatch))await chooseBatch(savedBatch);
+ await refreshJobs();$('choose').disabled=$('folderBtn').disabled=false;notify('Ready to upload.');setInterval(()=>refreshJobs().catch(e=>notify(e.message)),4000)})().catch(e=>notify(e.message));
+</script></html>

@@ -1,0 +1,10 @@
+/batches/
+/folder-results/
+/pipeline.zip
+/.venv/
+/models/
+__pycache__/
+*.py[cod]
+*.gguf
+*.log
+.env

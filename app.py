@@ -1,0 +1,379 @@
+from pathlib import Path
+import io, json, tempfile, uuid, zipfile, os, threading
+from functools import lru_cache
+import numpy as np
+from PIL import Image, ImageOps
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import FileResponse, Response
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
+from semantic import detect, recognize, LABELS, ENGINE
+from feedback import correction_examples, apply_examples
+from concurrent.futures import ThreadPoolExecutor
+import logging
+import time
+import urllib.request
+import urllib.error
+
+worker=ThreadPoolExecutor(max_workers=1)
+export_worker=ThreadPoolExecutor(max_workers=1)
+export_jobs={}
+feedback_jobs={}
+
+
+app=FastAPI(docs_url=None,redoc_url=None)
+ROOT=Path(__file__).resolve().parent
+DATA=ROOT/'batches'
+DATA.mkdir(exist_ok=True)
+lock=threading.Lock()
+def folder(request):
+    key=request.headers.get('x-block-workspace') or request.cookies.get('batch','')
+    if len(key)!=32 or any(c not in '0123456789abcdef' for c in key): raise HTTPException(403,'Reopen the workspace')
+    return DATA/key
+def metadata(request,i):
+    if len(i)!=32 or not all(c in '0123456789abcdef' for c in i): raise HTTPException(404)
+    p=folder(request)/(i+'.json')
+    if not p.is_file(): raise HTTPException(404)
+    return p
+def save(p,obj):
+    with tempfile.NamedTemporaryFile(mode='w',dir=p.parent,delete=False) as f:
+        json.dump(obj,f)
+    os.replace(f.name,p)
+@app.get('/')
+def home(request:Request):
+    return FileResponse(ROOT/'index.html',headers={'Cache-Control':'no-store'})
+@app.post('/session')
+def session(request:Request):
+    try:
+        key=folder(request).name
+    except HTTPException:
+        key=uuid.uuid4().hex
+    from fastapi.responses import JSONResponse
+    return JSONResponse({'key':key},headers={'Cache-Control':'no-store'})
+@lru_cache(maxsize=4096)
+def cached_metadata(path, mtime, length):
+    return json.loads(path.read_text())
+
+def read_metadata(path):
+    stat=path.stat()
+    return cached_metadata(path,stat.st_mtime_ns,stat.st_size)
+
+def feedback_examples(directory, exclude=None):
+    sources=sorted(directory.glob('*.json'),key=lambda p:p.stat().st_mtime_ns,reverse=True)
+    return [example for source in sources if source!=exclude
+            for example in read_metadata(source).get('feedback',[])]
+
+def learn(image, blocks, directory, exclude=None):
+    return apply_examples(blocks,image.size,feedback_examples(directory,exclude),
+                          lambda:recognize(np.asarray(image.convert('RGB'))))
+
+def apply_workspace_feedback(directory):
+    changed=0
+    try:
+        examples=feedback_examples(directory)
+        for path in directory.glob('*.json'):
+            obj=read_metadata(path)
+            if obj.get('reviewed') or obj.get('state','ready')!='ready':
+                continue
+            baseline=obj.get('inferred_blocks',obj['blocks'])
+            with Image.open(path.with_suffix('.png')) as image:
+                blocks,count=apply_examples(baseline,image.size,examples,
+                                            lambda:recognize(np.asarray(image.convert('RGB'))))
+            if blocks==obj['blocks'] or (not count and not obj.get('learnedCorrections')):
+                continue
+            with lock:
+                if read_metadata(path)!=obj:
+                    continue
+                save(path,dict(obj,blocks=blocks,inferred_blocks=baseline,learnedCorrections=count))
+                changed+=1
+        feedback_jobs[directory]={'state':'ready','changed':changed}
+    except Exception:
+        logging.exception('Could not apply saved feedback')
+        feedback_jobs[directory]={'state':'failed','changed':changed}
+
+@app.post('/apply-feedback')
+def queue_feedback(request:Request):
+    directory=folder(request)
+    with lock:
+        if feedback_jobs.get(directory,{}).get('state')!='queued':
+            feedback_jobs[directory]={'state':'queued'}
+            worker.submit(apply_workspace_feedback,directory)
+    return feedback_jobs[directory]
+
+PRIVATE_FIELDS={'feedback','feedback_baseline','inferred_blocks'}
+
+def public_info(obj, summary=False):
+    return {k:v for k,v in obj.items() if k not in PRIVATE_FIELDS and (not summary or k!='blocks')}
+
+@app.get('/list')
+def listing(request:Request, summary:bool=False):
+    directory=folder(request)
+    marker=ROOT/'folder-results'/'.workspace'
+    paths=sorted(directory.glob('*.json'))
+    rows=[read_metadata(p) for p in paths]
+    return {
+        'folderExport': (ROOT/'folder-results'/'annotated-folder.zip').is_file() and marker.is_file() and marker.read_text().strip()==directory.name,
+        'labels':LABELS,
+        'feedbackJob':feedback_jobs.get(directory),
+        'feedbackCount':sum(len(o.get('feedback',[])) for o in rows),
+        'items':[dict(public_info(o,summary), revision=p.stat().st_mtime_ns//1000)
+                 for p,o in zip(paths,rows)],
+    }
+
+@app.get('/item/{i}')
+def item(i:str,request:Request):
+    return public_info(read_metadata(metadata(request,i)))
+
+FAST_ENGINE="PaddleOCR PP-OCRv4 with section and layout checks"
+
+def process(data,name,directory,background=False,mode="vision",batch=None,batch_name=None):
+    try:
+        with Image.open(io.BytesIO(data)) as src:
+            if src.format not in ('JPEG','PNG','WEBP') or src.width*src.height>24000000: raise ValueError()
+            im=ImageOps.exif_transpose(src).convert('RGBA')
+            base=Image.new('RGB',im.size,'white')
+            base.paste(im,mask=im.getchannel('A'))
+    except (ValueError,OSError,Image.DecompressionBombError): raise HTTPException(422,'Use a JPEG, PNG or WebP up to 24 megapixels')
+    inferred=[] if background else detect(base,use_vlm=mode=="vision")
+    blocks,count=learn(base,inferred,directory) if not background else ([],0)
+    i=uuid.uuid4().hex
+    directory.mkdir(exist_ok=True)
+    info=dict(id=i,name=name[:250],width=base.width,height=base.height,blocks=blocks,engine=ENGINE if mode=="vision" else FAST_ENGINE,mode=mode,state="queued" if background else "ready")
+    if batch:
+        info.update(batch=batch,batchName=batch_name or "Folder")
+    if count: info.update(inferred_blocks=inferred, learnedCorrections=count)
+    base.save(directory/(i+'.png'))
+    save(directory/(i+'.json'),info)
+    if background: worker.submit(regroup,directory/(i+'.json'))
+    return public_info(info)
+
+def regroup(p):
+    with lock:
+        obj=json.loads(p.read_text())
+        obj['state']='processing'
+        save(p,obj)
+    try:
+        if os.environ.get('BLOCK_WAIT_FOR_LOCAL_MODEL')=='1':
+            deadline=time.monotonic()+1200
+            while True:
+                try:
+                    with urllib.request.urlopen('http://127.0.0.1:3011/health',timeout=2) as response:
+                        if response.status==200: break
+                except (OSError,urllib.error.URLError):
+                    pass
+                if time.monotonic()>=deadline: raise RuntimeError('Local Qwen server did not become ready')
+                time.sleep(3)
+        with Image.open(p.with_suffix('.png')) as im:
+            mode=obj.get('mode','vision')
+            inferred=detect(im,use_vlm=mode=='vision')
+            blocks,count=learn(im,inferred,p.parent,p)
+        with lock:
+            current=json.loads(p.read_text())
+            if current['blocks']!=obj['blocks']:
+                raise RuntimeError('Annotations changed during processing')
+            current.update(blocks=blocks,state='ready',engine=ENGINE if mode=='vision' else FAST_ENGINE,learnedCorrections=count)
+            if count: current['inferred_blocks']=inferred
+            else: current.pop('inferred_blocks',None)
+            current.pop('error',None)
+            save(p,current)
+    except Exception as err:
+        logging.exception('Annotation job failed')
+        with lock:
+            current=json.loads(p.read_text())
+            current.update(state='failed',error=str(err)[:250])
+            save(p,current)
+
+def schedule(p):
+    with lock:
+        obj=json.loads(p.read_text())
+        if obj.get('state') in ('processing','queued'): return
+        if obj.get('blocks') and not p.with_suffix('.prior').exists():
+            save(p.with_suffix('.prior'),obj)
+        obj.update(state='queued')
+        save(p,obj)
+        worker.submit(regroup,p)
+
+@app.on_event('startup')
+def resume_jobs():
+    if os.environ.get('BLOCK_BATCH_IMPORT')=='1':
+        return
+    for p in DATA.glob('*/*.json'):
+        obj=json.loads(p.read_text())
+        if obj.get('state') in ('queued','processing'):
+            worker.submit(regroup,p)
+
+@app.on_event('shutdown')
+def pause_jobs():
+    worker.shutdown(wait=False,cancel_futures=True)
+    export_worker.shutdown(wait=False,cancel_futures=True)
+
+@app.post('/regroup')
+def regroup_folder(request:Request):
+    for p in folder(request).glob('*.json'):
+        obj=json.loads(p.read_text())
+        if not obj.get('reviewed') and (obj.get('engine') not in (ENGINE,FAST_ENGINE) or obj.get('state')=='failed'):
+            schedule(p)
+    return {'queued':True}
+
+@app.post('/upload')
+async def upload(request:Request,name:str,background:bool=True,mode:str='vision',batch:str|None=None,batch_name:str|None=None):
+    if batch is not None and (len(batch)!=32 or any(c not in '0123456789abcdef' for c in batch)):
+        raise HTTPException(422,'Invalid folder upload ID')
+    batch_name=Path((batch_name or '').replace(chr(92),'/')).name.strip()[:120] or 'Folder'
+    if mode not in ('vision','layout'): raise HTTPException(422,'Unknown annotation mode')
+    data=bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data)>32*1024**2: raise HTTPException(413,'Maximum file size is 32 MB')
+    return await run_in_threadpool(process,data,name,folder(request),background,mode,batch,batch_name)
+@app.get('/image/{i}')
+def original(i:str,request:Request):
+    return FileResponse(metadata(request,i).with_suffix('.png'))
+@app.put('/blocks/{i}')
+async def edit(i:str,request:Request):
+    p=metadata(request,i)
+    obj=json.loads(p.read_text())
+    blocks=await request.json()
+    if not isinstance(blocks,list) or len(blocks)>5000: raise HTTPException(422)
+    for b in blocks:
+        if not isinstance(b,dict) or b.get('label') not in LABELS or not isinstance(b.get('text'),str): raise HTTPException(422)
+        box=b.get('box')
+        if not isinstance(box,list) or len(box)!=4 or not all(type(v)==int for v in box): raise HTTPException(422)
+        x,y,r,d=box
+        if not(0<=x<r<=obj['width'] and 0<=y<d<=obj['height']): raise HTTPException(422)
+    with lock:
+        obj=json.loads(p.read_text())
+        if obj.get('state') in ('queued','processing'): raise HTTPException(409,'Annotation is running')
+        baseline=obj.setdefault('feedback_baseline',obj.get('inferred_blocks',obj['blocks']))
+        obj['feedback']=correction_examples(baseline,blocks,(obj['width'],obj['height']))
+        obj['blocks']=blocks
+        obj['reviewed']=True
+        save(p,obj)
+    return {'saved':True,'feedbackCount':len(obj['feedback'])}
+def write_annotations(rows, destination):
+    # Reserve original names before assigning suffixes to duplicates.
+    names={info['name'] for _,info in rows}
+    keys=set()
+    with destination.open('w',encoding='utf-8') as file:
+        file.write('{')
+        for _,info in sorted(rows,key=lambda row:(row[1]['name'],row[1]['id'])):
+            key=info['name']
+            if key in keys:
+                duplicate=2
+                while f"{key} ({duplicate})" in names or f"{key} ({duplicate})" in keys:
+                    duplicate+=1
+                key=f"{key} ({duplicate})"
+            file.write(',\n' if keys else '\n')
+            keys.add(key)
+            json.dump(key,file,ensure_ascii=False)
+            file.write(': ')
+            json.dump([{'box':b['box'],'text':b['text']} for b in info['blocks']],file,ensure_ascii=False)
+        file.write('\n}\n')
+
+def export_rows(directory, partial=False,batch=None):
+    rows=[(p,read_metadata(p)) for p in directory.glob('*.json')]
+    if batch is not None:
+        rows=[row for row in rows if row[1].get('batch')==batch]
+    ready=[row for row in rows if row[1].get('state','ready')=='ready']
+    if not ready:
+        raise HTTPException(404,'No completed images to export')
+    if not partial and len(ready)!=len(rows):
+        raise HTTPException(409,'Finish or retry annotation before exporting the batch')
+    return ready
+
+@app.get('/export')
+def export(request:Request):
+    return annotation_response(export_rows(folder(request)))
+
+def annotation_response(rows, filename="product-blocks.json"):
+    with tempfile.NamedTemporaryFile(delete=False,suffix='.json') as tmp:
+        destination=Path(tmp.name)
+    try:
+        write_annotations(rows,destination)
+        return FileResponse(destination,filename=filename,media_type='application/json',background=BackgroundTask(destination.unlink,missing_ok=True))
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+
+def prepare_export(ticket,rows):
+    job=export_jobs[ticket]
+    try:
+        write_annotations(rows,job['path'])
+        job['expires']=time.monotonic()+3600
+        job['state']='ready'
+    except Exception:
+        logging.exception('Could not create annotation JSON')
+        job['path'].unlink(missing_ok=True)
+        job['state']='failed'
+    finally:
+        job['expires']=time.monotonic()+3600
+
+@app.post('/export-jobs')
+def begin_export(request:Request,batch:str|None=None):
+    directory=folder(request)
+    with lock:
+        for ticket, job in list(export_jobs.items()):
+            if job.get('expires',float('inf'))<time.monotonic():
+                job['path'].unlink(missing_ok=True)
+                del export_jobs[ticket]
+        existing=next((ticket for ticket,job in export_jobs.items()
+                       if job['workspace']==directory and job['batch']==batch and job['state']=='preparing'),None)
+        if existing:
+            return {'ticket':existing}
+        rows=export_rows(directory,partial=True,batch=batch)
+        filename=f"{rows[0][1]['batchName']}-annotations.json" if batch else 'product-blocks.json'
+        ticket=uuid.uuid4().hex
+        with tempfile.NamedTemporaryFile(delete=False,suffix='.json') as tmp:
+            destination=Path(tmp.name)
+        export_jobs[ticket]=dict(workspace=directory,batch=batch,filename=filename,path=destination,state='preparing',count=len(rows))
+        export_worker.submit(prepare_export,ticket,rows)
+        return {'ticket':ticket}
+
+@app.get('/export-jobs/{ticket}')
+def export_status(ticket:str,request:Request):
+    job=export_jobs.get(ticket)
+    if not job or job['workspace']!=folder(request):
+        raise HTTPException(404)
+    return {k:job[k] for k in ('state','count')}
+
+@app.get('/download/{ticket}')
+def download_export(ticket:str):
+    job=export_jobs.get(ticket)
+    if not job or job['state']!='ready' or job['expires']<time.monotonic():
+        raise HTTPException(404)
+    return FileResponse(job['path'],filename=job['filename'],media_type='application/json',headers={'Cache-Control':'private, no-store'})
+
+@lru_cache(maxsize=1)
+def reviewed_folder_ids(archive, revision):
+    with zipfile.ZipFile(archive) as source:
+        return {json.loads(source.read(name))['id'] for name in source.namelist()
+                if name.endswith('/blocks.json')}
+
+@app.get('/folder-export')
+def export_reviewed_folder(request:Request):
+    directory=folder(request)
+    archive=ROOT/'folder-results'/'annotated-folder.zip'
+    marker=ROOT/'folder-results'/'.workspace'
+    if not marker.is_file() or marker.read_text().strip()!=directory.name or not archive.is_file():
+        raise HTTPException(404,'The folder export is unavailable')
+    ids=reviewed_folder_ids(archive,archive.stat().st_mtime_ns)
+    rows=[row for row in export_rows(directory,partial=True) if row[1]['id'] in ids]
+    if not rows:
+        raise HTTPException(404,'No completed images to export')
+    return annotation_response(rows,'annotated-folder.json')
+
+@app.get('/source')
+def source():
+    files = (
+        'README.md', 'requirements.txt', 'app.py', 'index.html', 'detector.py',
+        'feedback.py', 'ingredients.py', 'layout.py', 'sections.py', 'semantic.py',
+        'test_feedback.py', 'test_sections.py', '.gitignore',
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED) as archive:
+        for name in files:
+            path = ROOT/name
+            if path.is_file():
+                archive.write(path,name)
+    return Response(buffer.getvalue(), media_type='application/zip',
+                    headers={'Content-Disposition':'attachment; filename="product-block-pipeline.zip"'})
