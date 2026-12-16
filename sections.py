@@ -3,7 +3,7 @@ import re
 from detector import bounds
 from ingredients import HOLDER, LICENCE, STOP, ingredient_label
 
-TABLE_HEADING = re.compile(r'^\W*(?:nutrition(?:al)?(?:\s*(?:facts|information|info))?|supplement\s*facts|typical\s*values|product\s*information)\s*[:：]?$', re.I)
+TABLE_HEADING = re.compile(r'^[^A-Za-z]*(?:nutrition(?:al)?(?:\s*(?:facts|information|info))?|supplement\s*facts|typical\s*values|product\s*information)\s*[:：]?$', re.I)
 VALUE = re.compile(r'\d\s*(?:kcal|kj|mg|[µμu]g|mcg|g\b|%)', re.I)
 FOOTNOTE = re.compile(r'(?:nutrient\s*reference\s*value|daily\s*value|(?:no\s*)?NRV\s*(?:not|established|=))', re.I)
 ALLERGEN = re.compile(r'^\W*(?:peas\s*are\s*legumes|for\s*allergens?|allergy\s*advice|allergen\s*(?:information|advice)|may\s*contain)', re.I)

@@ -6,20 +6,21 @@ from detector import bounds
 from ingredients import HOLDER, LICENCE, ingredient_label, ingredient_spans
 
 HEADINGS={
- 'Directions': r'suggested (?:use|intake)|recommended (?:intake|dose|use)|directions|how to use|dosage',
+ 'Directions': r'suggested (?:use|intake)|recommended (?:intake|dose|use)|directions|how to use|dosage|method of (?:intake|use)',
  'Ingredients':r'(?:active |other |full )?ingredients?',
  'Allergens':r'allergen(?:s| information| advice| warning)?|contains(?=\s*:)',
- 'Storage':r'storage|store in|keep refrigerated',
+ 'Storage':r'storage|store in|keep refrigerated|precautions? for storage',
  'Date and batch':r'expiry|best before|batch (?:no|number)|expiration',
- 'Warnings':r'caution|warnings?|precautions?|food supplements should not',
+ 'Warnings':r'caution|warnings?|precautions?|food supplements should not|precautions? for intake',
  'Address':r'manufactured (?:in .*? )?for|manufactured by|distributed by|imported by',
  'Composition table':r'nutrition(?:al)?\s*(?:facts|information|values)|supplement facts|product information|typical values',
  'Audience':r'who is this for',
  'Formulation':r'what is',
  'Benefit claims':r'why is|(?:key )?benefits',
  'Manufacturing claim':r'formulated by',
- 'Origin':r'made in|manufactured in',
- 'Contact':r'www\.|https?://|contact us',
+ 'Origin':r'made in|manufactured in|product of',
+ 'Contact':r'www\.|https?://|contact us|customer cent(?:er|re)',
+ 'Pack description':r'packing material|inner backing material',
 }
 PATTERNS=[(label,re.compile(r'^\W*(?:'+pattern+r')\b',re.I)) for label,pattern in HEADINGS.items()]
 MEASUREMENT=re.compile(r'^\s*\d[\d,.]*\s*(?:mg|μg|µg|mcg|kcal|%|g\b)',re.I)

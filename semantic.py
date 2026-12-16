@@ -16,8 +16,9 @@ from rapid_layout.utils.typings import RapidLayoutInput
 from detector import LABELS, bounds
 from ingredients import ingredient_spans
 from layout import layout
-from sections import (VALUE, borderless_tables, medicine_identity,
-                      medicine_sections, table_rows)
+from sections import (FOOTNOTE, SERVING, TABLE_HEADING, VALUE, borderless_tables,
+                      medicine_identity, medicine_sections, table_rows)
+from layout import category
 
 MODEL = 'Qwen2.5-VL-3B-Instruct'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks'
@@ -49,26 +50,80 @@ def layout_model():
         model_type=ModelType.PP_DOC_LAYOUTV3,
         conf_thresh=float(os.environ.get('BLOCK_LAYOUT_CONF','0.4'))))
 
-def framed_tables(rgb,lines):
-    """Locate printed composition panels with the RapidLayout document model."""
+TEXT_REGIONS={'text','paragraph_title','abstract','content','reference_content',
+              'footer','header','aside_text','vision_footnote','footnote','number'}
+
+def layout_regions(rgb):
+    """Read the page's printed regions once with the RapidLayout model."""
     try:
         found=layout_model()(rgb)
     except Exception:
         logging.warning('RapidLayout unavailable; relying on text layout only',exc_info=True)
         return []
+    return [([int(round(v)) for v in list(box)[:4]],name)
+            for box,name in zip(found.boxes,found.class_names)]
+
+def covered(box,outer):
+    """Fraction of box that outer contains."""
+    x,y,r,d=box
+    wide=min(r,outer[2])-max(x,outer[0])
+    tall=min(d,outer[3])-max(y,outer[1])
+    return max(0,wide)*max(0,tall)/max(1,(r-x)*(d-y))
+
+def framed_tables(regions,lines):
+    """Locate printed composition panels, with their title and footnote strips."""
     tables=[]
-    for box,name in zip(found.boxes,found.class_names):
+    for box,name in regions:
         if name!='table':
             continue
-        box=[int(round(v)) for v in list(box)[:4]]
-        members=[l for l in lines if inside(l['box'],box)]
-        if sum(bool(VALUE.search(l['text'])) for l in members)<3:
+        if sum(bool(VALUE.search(l['text'])) for l in lines if inside(l['box'],box))<3:
             continue
         if any(inside(box,t['box']) or inside(t['box'],box) for t in tables):
             continue
+        box=list(box)
+        # A bilingual panel keeps its title and its reference note in neighbouring
+        # regions; the printed panel is all of them together.
+        for other,kind in regions:
+            if kind not in TEXT_REGIONS:
+                continue
+            side=min(abs(other[3]-box[1]),abs(box[3]-other[1]))
+            spread=min(other[2],box[2])-max(other[0],box[0])
+            if side>(other[3]-other[1]) or spread<.6*min(other[2]-other[0],box[2]-box[0]):
+                continue
+            texts=[l['text'].strip() for l in lines if inside(l['box'],other)]
+            if any(TABLE_HEADING.fullmatch(t) or FOOTNOTE.search(t) or SERVING.match(t)
+                   for t in texts):
+                box=bounds([box,list(other)])
         tables.append(dict(label='Composition table',box=box,
-                           text='\n'.join(l['text'] for l in members)))
+                           text='\n'.join(l['text'] for l in lines if inside(l['box'],box))))
     return tables
+
+def region_blocks(regions,lines):
+    """Group OCR lines by the printed regions instead of by guessed geometry.
+
+    An angled photograph gives axis-aligned boxes that interleave across
+    neighbouring paragraphs, which pure spacing rules cannot separate.
+    """
+    panels=[box for box,name in regions if name in TEXT_REGIONS]
+    buckets,leftover={},[]
+    for line in lines:
+        best,score,tightest=None,.55,None
+        for i,box in enumerate(panels):
+            share=covered(line['box'],box)
+            size=(box[2]-box[0])*(box[3]-box[1])
+            if share>score or (share>=score and tightest is not None and size<tightest):
+                best,score,tightest=i,share,size
+        if best is None:
+            leftover.append(line)
+        else:
+            buckets.setdefault(best,[]).append(line)
+    blocks=[]
+    for members in buckets.values():
+        members.sort(key=lambda l:(l['box'][1],l['box'][0]))
+        text='\n'.join(l['text'] for l in members)
+        blocks.append(dict(label=category(text) or 'Other text',
+                           box=bounds([l['box'] for l in members]),text=text))
+    return blocks,leftover
 
 def propose(image,lines,tables):
     view=image.copy()
@@ -103,7 +158,8 @@ def detect(image,use_vlm=True):
     fixed = [block for block, _ in spans]
     lines = [line for i, line in enumerate(lines) if i not in covered]
 
-    framed = [t for t in framed_tables(rgb, lines)
+    regions = layout_regions(rgb)
+    framed = [t for t in framed_tables(regions, lines)
               if not any(inside(b['box'], t['box']) for b in fixed)]
     spans = borderless_tables(lines)
     # Prefer a detected frame if it encloses the structured scan, including its notes.
@@ -122,6 +178,8 @@ def detect(image,use_vlm=True):
         fixed.extend(children if len(children) > 1 else [])
     lines = [line for i,line in enumerate(lines) if i not in covered and
              not any(inside(line['box'], b['box']) for b in tables)]
+    grouped, lines = region_blocks(regions, lines)
+    fixed.extend(grouped)
     if not lines and fixed:
         return sorted(fixed, key=lambda b: (b['box'][1], b['box'][0]))
     if not use_vlm:
