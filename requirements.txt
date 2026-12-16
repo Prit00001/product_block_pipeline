@@ -1,4 +1,7 @@
 Pillow>=10
 fastapi>=0.110
 uvicorn>=0.24
+numpy>=1.24
+opencv-python-headless>=4.8
 rapidocr-onnxruntime==1.4.4
+rapid-layout>=3.4

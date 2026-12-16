@@ -1,7 +1,7 @@
 import unittest
 
 from ingredients import ingredient_spans
-from sections import borderless_tables, medicine_sections
+from sections import borderless_tables, medicine_sections, table_rows
 
 
 def line(text, x, y, width, height=16):
@@ -70,3 +70,53 @@ class SectionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CentredHeadingTests(unittest.TestCase):
+    """The Amazon_248 panel: a centred title above rows that start to its left."""
+
+    def panel(self):
+        return [
+            line('Nutritional Information', 595, 270, 490, 40),
+            line('Serving Size: 1 Softgel', 210, 345, 310, 30),
+            line('Servings per Container: 180', 210, 386, 390, 30),
+            line('Amount Per Serving', 212, 448, 310, 30),
+            line('NRV*', 1335, 440, 80, 30),
+            line('Evening Primrose Oil', 212, 505, 310, 30),
+            line('1000mg', 1170, 505, 95, 30),
+            line('Providing', 212, 556, 130, 30),
+            line('Omega-6', 218, 602, 145, 30),
+            line('101mg', 1163, 602, 90, 30),
+            line('(as Gamma Linolenic Acid)', 218, 638, 370, 30),
+            line('Omega-9 (as Oleic Acid)', 218, 684, 350, 30),
+            line('256mg', 1163, 684, 95, 30),
+            line('Omega-6 (as Linolenic Acid)', 218, 733, 410, 30),
+            line('503mg', 1163, 733, 95, 30),
+            line('*Nutrient Reference Value tNRV not established', 207, 793, 580, 30),
+        ]
+
+    def test_centred_heading_still_finds_the_whole_panel(self):
+        lines = self.panel()
+        (table, ids), = borderless_tables(lines)
+        self.assertEqual(ids, set(range(len(lines))))
+        self.assertEqual(table['box'], [207, 270, 1415, 823])
+
+    def test_panel_splits_into_serving_row_and_note_sections(self):
+        lines = self.panel()
+        (_, ids), = borderless_tables(lines)
+        rows = table_rows([lines[i] for i in sorted(ids)])
+        self.assertEqual([r['box'] for r in rows], [
+            [210, 345, 600, 416],    # serving strip
+            [212, 440, 1415, 535],   # Amount Per Serving + first measured row
+            [212, 556, 1258, 763],   # Providing section, wrapped lines included
+            [207, 793, 787, 823],    # footnote
+        ])
+        self.assertIn('1000mg', rows[1]['text'])
+        self.assertIn('(as Gamma Linolenic Acid)', rows[2]['text'])
+        self.assertTrue(all(r['label'] == 'Composition row' for r in rows))
+
+    def test_wrapped_line_does_not_open_a_section(self):
+        lines = self.panel()
+        (_, ids), = borderless_tables(lines)
+        rows = table_rows([lines[i] for i in sorted(ids)])
+        self.assertEqual(len(rows), 4)

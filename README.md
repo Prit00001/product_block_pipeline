@@ -1,6 +1,6 @@
 # Block Studio
 
-Upload images or a folder. The server keeps each image in its original, EXIF-oriented pixel dimensions. A single background worker runs PaddleOCR PP-OCRv4 text detection and recognition through RapidOCR/ONNX, uses visible borders and measured rows to identify complete nutrition tables, and groups printed ingredient and medicine sections before sending remaining regions to Qwen2.5-VL-3B-Instruct. The ingredient checks keep headings with wrapped lists across blank spacing, and preserve distinct allergen, active ingredient, excipient, authorisation holder and licence sections. If Qwen times out or returns invalid output, OCR layout grouping supplies the remaining boxes. Qwen assigns adjacent lines to information blocks. The app grounds text groups in the original OCR coordinates and allows visual boxes for icons. Low-resolution print, curved packaging and multilingual text may require manual corrections.
+Upload images or a folder. The server keeps each image in its original, EXIF-oriented pixel dimensions. A single background worker runs PaddleOCR PP-OCRv4 text detection and recognition through RapidOCR/ONNX, locates composition panels with the RapidLayout PP-DocLayoutV3 document model and with measured rows, and groups printed ingredient and medicine sections before sending remaining regions to Qwen2.5-VL-3B-Instruct. A composition panel is kept as one block and also split into its serving, measured-row and footnote sections, which are nested inside it. The ingredient checks keep headings with wrapped lists across blank spacing, and preserve distinct allergen, active ingredient, excipient, authorisation holder and licence sections. If Qwen times out or returns invalid output, OCR layout grouping supplies the remaining boxes. Qwen assigns adjacent lines to information blocks. The app grounds text groups in the original OCR coordinates and allows visual boxes for icons. Low-resolution print, curved packaging and multilingual text may require manual corrections.
 
 ## Local setup
 Use Python 3.12. From the project directory, run:
@@ -12,7 +12,7 @@ python -m pip install -r requirements.txt
 python -m uvicorn app:app --host 127.0.0.1 --port 3000
 ```
 
-On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`. Open http://localhost:3000 and choose **OCR + layout rules (faster)** to use PaddleOCR directly.
+On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`. Open http://localhost:3000 and choose **OCR + layout rules (faster)** to use PaddleOCR directly. RapidLayout downloads its ONNX weights on the first image and caches them.
 
 ### Optional vision model
 
@@ -25,7 +25,7 @@ Open http://localhost:3000. Both OCR and model inference run locally. If using a
 ## Processing and review
 Keep the tab open until uploads finish. Queued images continue on the server and queued or in-progress jobs resume when the server restarts. The same browser workspace shows progress after a refresh. Regroup existing images reprocesses eligible images from their original pixels and retries failed images. Edited and reviewed annotations are retained. Previous eligible annotations are backed up to the image's .prior file.
 
-Choose a block number to redraw or remove it, or draw a new one. Save edits before export. The download is a UTF-8 JSON object keyed by image filename. Duplicate filenames receive a numeric suffix. Each image maps to an array of blocks containing only `box` and `text`. Coordinates use `[left, top, right, bottom]` in the original EXIF-oriented image's pixels. Right and bottom edges are exclusive. Redrawing a box does not regenerate OCR text. JPEG, PNG and WebP uploads can be up to 32 MB and 24 megapixels each.
+Clicking inside nested blocks selects the tightest one. Choose a block number to redraw or remove it, or draw a new one. Save edits before export. The download is a UTF-8 JSON object keyed by image filename. Duplicate filenames receive a numeric suffix. Each image maps to an array of blocks containing only `box` and `text`. A composition panel is exported both as the whole panel and as its row sections, so those boxes overlap and their text appears twice. Coordinates use `[left, top, right, bottom]` in the original EXIF-oriented image's pixels. Right and bottom edges are exclusive. Redrawing a box does not regenerate OCR text. JPEG, PNG and WebP uploads can be up to 32 MB and 24 megapixels each.
 
 ## Large batches and saved corrections
 Folder uploads are queued on disk and each selection creates a separate review batch. Use Review batch to switch folders. Download folder JSON exports only the completed images in the selected folder and names the file after that folder. Leave the tab open until the files finish uploading. Processing continues after upload, and the queue resumes after the server restarts. OCR + vision model uses Qwen for remaining ambiguous regions and takes longer on CPU. OCR + layout rules processes those regions locally with faster layout rules. Both modes use the ingredient and table checks and saved correction examples. Download completed annotations builds a JSON snapshot on the server while the rest of the queue runs.

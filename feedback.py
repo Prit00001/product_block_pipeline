@@ -116,7 +116,8 @@ def apply_examples(blocks, size, examples, read_lines):
         boxes=[mapped_box(b['box'], source, target, size) for b in example['after']]
         if not all(boxes) or any(
             overlap(a,b['box'])>.2*min(area(a),area(b['box']))
-            for a in boxes for b in result if all(b is not original for original in originals)
+            for a in boxes for b in result
+            if not b.get('container') and all(b is not original for original in originals)
         ):
             continue
         if len(boxes)==1 and overlap(boxes[0],target)>=.95*max(area(target),area(boxes[0])):
