@@ -78,7 +78,7 @@ function append(item){
 async function save(){
  if(!dirty)return;
  const response=await request('/blocks/'+current.id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(current.blocks)});
- changed(false);notify(response.feedbackCount?'Edits saved. Matching corrections will inform future annotations.':'Edits saved.')
+ changed(false);notify(response.applying?'Edits saved. Applying them to unreviewed images…':'Edits saved.');if(response.applying)refreshJobs()
 }
 async function chooseBatch(id){
  await save();

@@ -98,6 +98,24 @@ def framed_tables(regions,lines):
                            text='\n'.join(l['text'] for l in lines if inside(l['box'],box))))
     return tables
 
+VISUAL_REGIONS={'image','seal','chart','header_image','footer_image'}
+BARCODE=re.compile(r'^[\s|]*\d[\d\s]{9,}$')
+
+def visual_blocks(regions,lines,taken):
+    """Keep printed marks the OCR cannot read, such as barcodes and seals."""
+    blocks=[]
+    for box,name in regions:
+        if name not in VISUAL_REGIONS:
+            continue
+        if any(inside(box,b['box']) or inside(b['box'],box) for b in taken):
+            continue
+        text='\n'.join(l['text'] for l in lines if inside(l['box'],box))
+        if not text.strip():
+            continue
+        label='Barcode' if BARCODE.match(text.replace('\n',' ')) else 'Other text'
+        blocks.append(dict(label=label,box=list(box),text=text))
+    return blocks
+
 def region_blocks(regions,lines):
     """Group OCR lines by the printed regions instead of by guessed geometry.
 
@@ -118,12 +136,30 @@ def region_blocks(regions,lines):
         else:
             buckets.setdefault(best,[]).append(line)
     blocks=[]
-    for members in buckets.values():
+    for index,members in buckets.items():
         members.sort(key=lambda l:(l['box'][1],l['box'][0]))
         text='\n'.join(l['text'] for l in members)
-        blocks.append(dict(label=category(text) or 'Other text',
-                           box=bounds([l['box'] for l in members]),text=text))
+        label=category(text) or ('Barcode' if BARCODE.match(text.replace('\n',' '))
+                                 else 'Other text')
+        blocks.append((dict(label=label,box=bounds([l['box'] for l in members]),text=text),
+                       panels[index]))
     return blocks,leftover
+
+def rejoin(blocks,settled):
+    """Fold a stray remainder back into the section that took its region."""
+    kept=[]
+    for block,panel in blocks:
+        if block['label']!='Other text' or len(block['text'].splitlines())>2:
+            kept.append(block); continue
+        hosts=[b for b in settled if not b.get('container')]
+        host=max(hosts,key=lambda b:covered(panel,b['box']),default=None)
+        share=covered(panel,host['box']) if host is not None else 0
+        if host is not None and share>=.5:
+            host['box']=bounds([host['box'],block['box']])
+            host['text']+='\n'+block['text']
+        else:
+            kept.append(block)
+    return kept
 
 def propose(image,lines,tables):
     view=image.copy()
@@ -179,7 +215,9 @@ def detect(image,use_vlm=True):
     lines = [line for i,line in enumerate(lines) if i not in covered and
              not any(inside(line['box'], b['box']) for b in tables)]
     grouped, lines = region_blocks(regions, lines)
-    fixed.extend(grouped)
+    fixed.extend(rejoin(grouped, fixed))
+    fixed.extend(visual_blocks(regions, lines, fixed))
+    lines = [l for l in lines if not any(inside(l['box'], b['box']) for b in fixed)]
     if not lines and fixed:
         return sorted(fixed, key=lambda b: (b['box'][1], b['box'][0]))
     if not use_vlm:
