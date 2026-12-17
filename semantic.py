@@ -196,6 +196,54 @@ def visual_blocks(regions,lines,taken):
         blocks.append(dict(label=label,box=list(box),text=text,confidence=score))
     return blocks
 
+HEADING_LINE=re.compile(r'.{2,60}:\s*$')
+# What a heading may introduce: running text, never another title. A title
+# belongs to whatever it titles, and a panel's title belongs to the panel.
+BODY_REGIONS=TEXT_REGIONS-{'paragraph_title','header','footer'}
+
+def fold_headings(regions,lines):
+    """Join a heading to the text it introduces.
+
+    A heading printed on its own line comes back as a region of its own, so
+    one block per region tears "SUGGESTED USE:" off the sentence beneath it.
+    A heading belongs with what it introduces, so fold the two together.
+
+    Only a line that announces something is folded: one that names a known
+    section or ends in a colon. A line that merely sits above another, such
+    as a web address over a postal one, is left where it is.
+    """
+    def text_of(box):
+        return ' '.join(l['text'] for l in lines if inside(l['box'],box)).strip()
+    announces=[bool(t) and bool(HEADING_LINE.match(t) or category(t))
+               for t in (text_of(box) for box,_,_ in regions)]
+    merged,taken=[],set()
+    for i,(box,name,score) in enumerate(regions):
+        if i in taken:
+            continue
+        if not announces[i]:
+            merged.append((box,name,score)); continue
+        tall=box[3]-box[1]
+        # Whatever is printed next, directly under this line. Reaching past it
+        # for a better fit would let a heading claim a paragraph that already
+        # has one of its own.
+        below=[j for j,(other,_,_) in enumerate(regions)
+               if j!=i and j not in taken and other[1]>=box[1]+tall*.5
+               and min(box[2],other[2])-max(box[0],other[0])
+                   >=.6*min(box[2]-box[0],other[2]-other[0])]
+        body=min(below,key=lambda j:regions[j][0][1],default=None)
+        if body is None:
+            merged.append((box,name,score)); continue
+        other,kind,_=regions[body]
+        # It has to be a paragraph, close under the line, and not itself a
+        # heading: a heading introduces a body, never another heading.
+        if kind not in BODY_REGIONS or announces[body] or other[1]-box[3]>tall*.6:
+            merged.append((box,name,score)); continue
+        other_score=regions[body][2]
+        taken.add(body)
+        # The pair is only as certain as its weaker half.
+        merged.append((bounds([list(box),list(other)]),kind,min(score,other_score)))
+    return merged
+
 def region_blocks(regions,lines):
     """Group OCR lines by the printed regions instead of by guessed geometry.
 
@@ -303,7 +351,7 @@ def group(image,rgb,lines,use_vlm=True):
     fixed = [block for block, _ in spans]
     lines = [line for i, line in enumerate(lines) if i not in covered]
 
-    regions = layout_regions(rgb)
+    regions = fold_headings(layout_regions(rgb), lines)
     framed = [t for t in framed_tables(regions, lines)
               if not any(inside(b['box'], t['box']) for b in fixed)]
     spans = borderless_tables(lines)

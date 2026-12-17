@@ -375,7 +375,7 @@ def source():
     files = (
         'README.md', 'requirements.txt', 'app.py', 'index.html', 'detector.py',
         'feedback.py', 'ingredients.py', 'layout.py', 'sections.py', 'semantic.py',
-        'evaluate.py', 'test_deskew.py', 'test_feedback.py', 'test_sections.py', '.gitignore',
+        'evaluate.py', 'test_deskew.py', 'test_headings.py', 'test_feedback.py', 'test_sections.py', '.gitignore',
     )
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED) as archive:
