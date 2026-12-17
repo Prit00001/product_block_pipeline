@@ -78,7 +78,7 @@ function append(item){
 async function save(){
  if(!dirty)return;
  const response=await request('/blocks/'+current.id,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(current.blocks)});
- changed(false);notify(response.feedbackCount?'Edits saved. Matching corrections will inform future annotations.':'Edits saved.')
+ changed(false);notify(response.applying?'Edits saved. Applying them to unreviewed images…':'Edits saved.');if(response.applying)refreshJobs()
 }
 async function chooseBatch(id){
  await save();
@@ -99,7 +99,7 @@ $('overlay').onclick=()=>{drawing(null);show=!show;$('overlay').textContent=show
 $('add').onclick=()=>drawing('new');
 const c=$('canvas');
 function pos(e){const r=c.getBoundingClientRect();return [Math.max(0,Math.min(c.width,Math.round((e.clientX-r.left)*c.width/r.width))),Math.max(0,Math.min(c.height,Math.round((e.clientY-r.top)*c.height/r.height)))]}
-c.onpointerdown=e=>{const [x,y]=pos(e);if(mode!==null){anchor=[x,y];c.setPointerCapture(e.pointerId)}else if(show){selected=current.blocks.findIndex(({box:[a,b,r,d]})=>x>=a&&x<=r&&y>=b&&y<=d);blocks();$('list').querySelector('.active')?.scrollIntoView({block:'nearest'})}};
+c.onpointerdown=e=>{const [x,y]=pos(e);if(mode!==null){anchor=[x,y];c.setPointerCapture(e.pointerId)}else if(show){selected=current.blocks.map((bl,i)=>i).filter(i=>{const [a,b,r,d]=current.blocks[i].box;return x>=a&&x<=r&&y>=b&&y<=d}).sort((i,j)=>{const A=current.blocks[i].box,B=current.blocks[j].box;return (A[2]-A[0])*(A[3]-A[1])-(B[2]-B[0])*(B[3]-B[1])})[0]??-1;blocks();$('list').querySelector('.active')?.scrollIntoView({block:'nearest'})}};
 c.onpointermove=e=>{if(anchor){drag=pos(e);paint()}};
 c.onpointercancel=()=>{drawing(null);paint()};
 c.onpointerup=e=>{if(!anchor)return;const [x,y]=pos(e),[a,b]=anchor,box=[Math.min(a,x),Math.min(b,y),Math.max(a,x),Math.max(b,y)];if(x!==a&&y!==b){if(mode==='new'){selected=current.blocks.length;current.blocks.push({label:'Other text',text:'',box})}else{current.blocks[mode].box=box}changed()}drawing(null);blocks()};

@@ -93,7 +93,9 @@ def apply_workspace_feedback(directory):
 
 @app.post('/apply-feedback')
 def queue_feedback(request:Request):
-    directory=folder(request)
+    return start_feedback(folder(request))
+
+def start_feedback(directory):
     with lock:
         if feedback_jobs.get(directory,{}).get('state')!='queued':
             feedback_jobs[directory]={'state':'queued'}
@@ -249,7 +251,11 @@ async def edit(i:str,request:Request):
         obj['blocks']=blocks
         obj['reviewed']=True
         save(p,obj)
-    return {'saved':True,'feedbackCount':len(obj['feedback'])}
+    # A hand-corrected layout is the training signal; spread it at once.
+    if obj['feedback']:
+        start_feedback(p.parent)
+    return {'saved':True,'feedbackCount':len(obj['feedback']),
+            'applying':bool(obj['feedback'])}
 def write_annotations(rows, destination):
     # Reserve original names before assigning suffixes to duplicates.
     names={info['name'] for _,info in rows}
