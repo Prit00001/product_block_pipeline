@@ -8,3 +8,6 @@ __pycache__/
 *.gguf
 *.log
 .env
+training/.venv/
+training/dataset/
+training/output/

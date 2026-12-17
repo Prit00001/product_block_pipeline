@@ -120,7 +120,8 @@ def recognize(rgb):
         x,y=np.maximum(np.floor(p.min(axis=0)).astype(int),0)
         r,d=np.minimum(np.ceil(p.max(axis=0)).astype(int),[rgb.shape[1],rgb.shape[0]])
         if r>x and d>y:
-            lines.append(dict(box=list(map(int,[x,y,r,d])),text=text))
+            lines.append(dict(box=list(map(int,[x,y,r,d])),text=text,
+                              score=float(score)))
     return lines
 
 @lru_cache(maxsize=1)
@@ -139,8 +140,8 @@ def layout_regions(rgb):
     except Exception:
         logging.warning('RapidLayout unavailable; relying on text layout only',exc_info=True)
         return []
-    return [([int(round(v)) for v in list(box)[:4]],name)
-            for box,name in zip(found.boxes,found.class_names)]
+    return [([int(round(v)) for v in list(box)[:4]],name,float(score))
+            for box,name,score in zip(found.boxes,found.class_names,found.scores)]
 
 def covered(box,outer):
     """Fraction of box that outer contains."""
@@ -152,7 +153,7 @@ def covered(box,outer):
 def framed_tables(regions,lines):
     """Locate printed composition panels, with their title and footnote strips."""
     tables=[]
-    for box,name in regions:
+    for box,name,score in regions:
         if name!='table':
             continue
         if sum(bool(VALUE.search(l['text'])) for l in lines if inside(l['box'],box))<3:
@@ -162,7 +163,7 @@ def framed_tables(regions,lines):
         box=list(box)
         # A bilingual panel keeps its title and its reference note in neighbouring
         # regions; the printed panel is all of them together.
-        for other,kind in regions:
+        for other,kind,_ in regions:
             if kind not in TEXT_REGIONS:
                 continue
             side=min(abs(other[3]-box[1]),abs(box[3]-other[1]))
@@ -173,7 +174,7 @@ def framed_tables(regions,lines):
             if any(TABLE_HEADING.fullmatch(t) or FOOTNOTE.search(t) or SERVING.match(t)
                    for t in texts):
                 box=bounds([box,list(other)])
-        tables.append(dict(label='Composition table',box=box,
+        tables.append(dict(label='Composition table',box=box,confidence=score,
                            text='\n'.join(l['text'] for l in lines if inside(l['box'],box))))
     return tables
 
@@ -183,7 +184,7 @@ BARCODE=re.compile(r'^[\s|]*\d[\d\s]{9,}$')
 def visual_blocks(regions,lines,taken):
     """Keep printed marks the OCR cannot read, such as barcodes and seals."""
     blocks=[]
-    for box,name in regions:
+    for box,name,score in regions:
         if name not in VISUAL_REGIONS:
             continue
         if any(inside(box,b['box']) or inside(b['box'],box) for b in taken):
@@ -192,8 +193,56 @@ def visual_blocks(regions,lines,taken):
         if not text.strip():
             continue
         label='Barcode' if BARCODE.match(text.replace('\n',' ')) else 'Other text'
-        blocks.append(dict(label=label,box=list(box),text=text))
+        blocks.append(dict(label=label,box=list(box),text=text,confidence=score))
     return blocks
+
+HEADING_LINE=re.compile(r'.{2,60}:\s*$')
+# What a heading may introduce: running text, never another title. A title
+# belongs to whatever it titles, and a panel's title belongs to the panel.
+BODY_REGIONS=TEXT_REGIONS-{'paragraph_title','header','footer'}
+
+def fold_headings(regions,lines):
+    """Join a heading to the text it introduces.
+
+    A heading printed on its own line comes back as a region of its own, so
+    one block per region tears "SUGGESTED USE:" off the sentence beneath it.
+    A heading belongs with what it introduces, so fold the two together.
+
+    Only a line that announces something is folded: one that names a known
+    section or ends in a colon. A line that merely sits above another, such
+    as a web address over a postal one, is left where it is.
+    """
+    def text_of(box):
+        return ' '.join(l['text'] for l in lines if inside(l['box'],box)).strip()
+    announces=[bool(t) and bool(HEADING_LINE.match(t) or category(t))
+               for t in (text_of(box) for box,_,_ in regions)]
+    merged,taken=[],set()
+    for i,(box,name,score) in enumerate(regions):
+        if i in taken:
+            continue
+        if not announces[i]:
+            merged.append((box,name,score)); continue
+        tall=box[3]-box[1]
+        # Whatever is printed next, directly under this line. Reaching past it
+        # for a better fit would let a heading claim a paragraph that already
+        # has one of its own.
+        below=[j for j,(other,_,_) in enumerate(regions)
+               if j!=i and j not in taken and other[1]>=box[1]+tall*.5
+               and min(box[2],other[2])-max(box[0],other[0])
+                   >=.6*min(box[2]-box[0],other[2]-other[0])]
+        body=min(below,key=lambda j:regions[j][0][1],default=None)
+        if body is None:
+            merged.append((box,name,score)); continue
+        other,kind,_=regions[body]
+        # It has to be a paragraph, close under the line, and not itself a
+        # heading: a heading introduces a body, never another heading.
+        if kind not in BODY_REGIONS or announces[body] or other[1]-box[3]>tall*.6:
+            merged.append((box,name,score)); continue
+        other_score=regions[body][2]
+        taken.add(body)
+        # The pair is only as certain as its weaker half.
+        merged.append((bounds([list(box),list(other)]),kind,min(score,other_score)))
+    return merged
 
 def region_blocks(regions,lines):
     """Group OCR lines by the printed regions instead of by guessed geometry.
@@ -201,11 +250,11 @@ def region_blocks(regions,lines):
     An angled photograph gives axis-aligned boxes that interleave across
     neighbouring paragraphs, which pure spacing rules cannot separate.
     """
-    panels=[box for box,name in regions if name in TEXT_REGIONS]
+    panels=[(box,score) for box,name,score in regions if name in TEXT_REGIONS]
     buckets,leftover={},[]
     for line in lines:
         best,score,tightest=None,.55,None
-        for i,box in enumerate(panels):
+        for i,(box,_) in enumerate(panels):
             share=covered(line['box'],box)
             size=(box[2]-box[0])*(box[3]-box[1])
             if share>score or (share>=score and tightest is not None and size<tightest):
@@ -221,8 +270,9 @@ def region_blocks(regions,lines):
             text='\n'.join(l['text'] for l in part)
             label=label or ('Barcode' if BARCODE.match(text.replace('\n',' '))
                             else 'Other text')
-            blocks.append((dict(label=label,box=bounds([l['box'] for l in part]),text=text),
-                           panels[index]))
+            blocks.append((dict(label=label,box=bounds([l['box'] for l in part]),
+                                text=text,confidence=panels[index][1]),
+                           panels[index][0]))
     return blocks,leftover
 
 def sections_within(members):
@@ -280,8 +330,20 @@ OCR [id, normalized box, text]: """+json.dumps(entries,ensure_ascii=False)
     return json.loads(message['message']['content'])['groups']
 
 def detect(image,use_vlm=True):
+    """Blocks for one label, each carrying how sure the models were."""
     rgb=np.asarray(image.convert('RGB'))
     lines=recognize(rgb)
+    blocks=group(image,rgb,lines,use_vlm)
+    for block in blocks:
+        read=[l['score'] for l in lines if inside(l['box'],block['box'])]
+        # A block the rules built has no region behind it, so it carries only
+        # how well its text was read; one the layout model found carries both.
+        block['textScore']=round(sum(read)/len(read),3) if read else None
+        if block.get('confidence') is not None:
+            block['confidence']=round(block['confidence'],3)
+    return blocks
+
+def group(image,rgb,lines,use_vlm=True):
     # Lock explicit sections before passing ambiguous regions to the VLM.
     spans = ingredient_spans(lines) + medicine_sections(lines)
     spans.extend(medicine_identity(lines, spans))
@@ -289,7 +351,7 @@ def detect(image,use_vlm=True):
     fixed = [block for block, _ in spans]
     lines = [line for i, line in enumerate(lines) if i not in covered]
 
-    regions = layout_regions(rgb)
+    regions = fold_headings(layout_regions(rgb), lines)
     framed = [t for t in framed_tables(regions, lines)
               if not any(inside(b['box'], t['box']) for b in fixed)]
     spans = borderless_tables(lines)

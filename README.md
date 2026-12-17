@@ -31,3 +31,35 @@ Clicking inside nested blocks selects the tightest one. Choose a block number to
 Folder uploads are queued on disk and each selection creates a separate review batch. Use Review batch to switch folders. Download folder JSON exports only the completed images in the selected folder and names the file after that folder. Leave the tab open until the files finish uploading. Processing continues after upload, and the queue resumes after the server restarts. OCR + vision model uses Qwen for remaining ambiguous regions and takes longer on CPU. OCR + layout rules processes those regions locally with faster layout rules. Both modes use the ingredient and table checks and saved correction examples. Download completed annotations builds a JSON snapshot on the server while the rest of the queue runs.
 
 Saving changed blocks records overlapping before and after groups in the current workspace and immediately starts a pass over the unreviewed images in that workspace, so a hand-corrected layout spreads without pressing Apply saved corrections. Subsequent images reuse a correction only when the original labels, OCR text and normalized positions closely match. Boundary changes, labels, merges and splits can transfer. Split or resized boxes use OCR from the destination image when new text must be assigned. Standalone additions and deletions require review on each image. The app does not retrain the model weights. Apply saved corrections to unreviewed images checks completed images in the same workspace and preserves reviewed images.
+
+A heading and the text it introduces are one block. A heading printed on its
+own line comes back from the layout model as a region of its own, so the
+regions are folded together first: a line that names a known section or ends
+in a colon joins the paragraph directly beneath it. A heading never absorbs
+another heading, never absorbs a panel's title, and never reaches past the
+block below it.
+
+Each block carries how sure the models were: `confidence` is the layout
+model's score for the region it came from, and `textScore` the mean
+recognition score of its text. A block the rules built has no region behind
+it and shows only the text score; a box you drew yourself shows neither,
+because nothing scored it. The list badge and the outline follow the weaker
+of the two, so the blocks worth checking stand out.
+
+## Measuring the grouping
+
+`evaluate.py` scores the blocks this pipeline returns against boxes drawn by
+hand and exported from Label Studio.
+
+```
+python evaluate.py export.json images/
+```
+
+The annotations need no labels. Two numbers matter beyond recall, because a
+plain overlap score hides both: *shattered* counts drawn boxes that came back
+in pieces, and *merged* counts returned blocks that swallowed two drawn boxes.
+Those are the failures a reader notices.
+
+Boxes drawn on the photographs as taken are in the original pixels, so the
+score runs without flattening. Pass `--deskew` only when the boxes were drawn
+on flattened images.
