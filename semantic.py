@@ -27,7 +27,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r7'
+REVISION = 'r8'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -184,6 +184,48 @@ def widen_tables(tables,lines,taken):
                 (l for l in lines if inside(l['box'],table['box'])),
                 key=lambda l:(l['box'][1],l['box'][0])))
     return tables
+
+def ruled_rows(gray,box,lines):
+    """Split a drawn table into the rows its printed rules mark out.
+
+    A row of a table is one block: its label and everything printed beside
+    it. Nothing in the text says where a row ends -- an ingredients row can
+    hold a gap as wide as the gap between two rows -- but the rules printed
+    across the table do, so they are what the rows are read from.
+    """
+    x,y,r,d=(int(v) for v in box)
+    crop=gray[max(0,y):d,max(0,x):r]
+    if crop.size==0 or crop.shape[1]<40:
+        return []
+    # A printed rule is a line of pixels that is mostly ink all the way
+    # across. A line of text never is: it has spaces between its words.
+    ink=(crop<200).mean(axis=1)>.6
+    edges=[]
+    for i,on in enumerate(ink):
+        if not on:
+            continue
+        if edges and i-edges[-1][1]<=2:
+            edges[-1][1]=i
+        else:
+            edges.append([i,i])
+    if len(edges)<3:
+        return []
+    rows=[]
+    for (_,top),(bottom,_) in zip(edges,edges[1:]):
+        band=sorted((l for l in lines
+                     if top<=(l['box'][1]+l['box'][3])/2-y<=bottom),
+                    key=lambda l:(l['box'][1],l['box'][0]))
+        if not band:
+            continue
+        text='\n'.join(l['text'] for l in band)
+        # The printed row, not the ink inside it: a row is the full width of
+        # the table, from the rule above it to the rule below.
+        rows.append(dict(box=[x,y+top,r,y+bottom],
+                         label=category(text.split('\n')[0]) or 'Other text',
+                         text=text,
+                         confidence=None))
+    return rows if len(rows)>1 else []
+
 
 def framed_tables(regions,lines):
     """Locate printed composition panels, with their title and footnote strips."""
@@ -477,6 +519,7 @@ def detect(image,use_vlm=True):
     return blocks
 
 def group(image,rgb,lines,use_vlm=True):
+    printed = list(lines)
     # Lock explicit sections before passing ambiguous regions to the VLM.
     spans = ingredient_spans(lines) + medicine_sections(lines)
     spans.extend(medicine_identity(lines, spans))
@@ -505,8 +548,32 @@ def group(image,rgb,lines,use_vlm=True):
         children = table_rows(members) if len(members) > 2 else []
         fixed.append(dict(table, container=True) if len(children) > 1 else table)
         fixed.extend(children if len(children) > 1 else [])
+    # A table the panel detector passed over is still a table. Its rows are
+    # its blocks: a grid of quantities carries no figures a composition
+    # panel would show, so it used to come apart into one block per cell.
+    gray=rgb[...,:3].mean(axis=2)
+    ruled=[]
+    for box,name,_ in regions:
+        if name!='table' or any(inside(box,t['box']) or inside(t['box'],box)
+                                for t in tables):
+            continue
+        held=[l for l in printed if inside(l['box'],box)]
+        # Only where nothing has read this table yet. A composition panel is
+        # already a block with rows of its own, and cutting it again by its
+        # rules takes those rows apart and leaves the stray figures behind.
+        if not held or sum(not any(inside(l['box'],b['box']) for b in fixed)
+                           for l in held)<.6*len(held):
+            continue
+        # Every line printed in the table, not just the ones still going
+        # spare: a row owns its label even where the label was read as a
+        # section of its own.
+        ruled.extend(ruled_rows(gray,box,held))
+    # A row takes back whatever was lifted out of it.
+    fixed=[b for b in fixed
+           if not any(inside(b['box'],row['box']) for row in ruled)]
+    fixed.extend(ruled)
     lines = [line for i,line in enumerate(lines) if i not in covered and
-             not any(inside(line['box'], b['box']) for b in tables)]
+             not any(inside(line['box'], b['box']) for b in tables+ruled)]
     grouped, lines = region_blocks(regions, lines)
     fixed.extend(rejoin(grouped, fixed))
     fixed.extend(visual_blocks(regions, lines, fixed))

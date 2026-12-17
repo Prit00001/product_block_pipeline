@@ -1,7 +1,8 @@
+import numpy as np
 """A figure printed beside a row is that row's amount."""
 import unittest
 
-from semantic import widen_tables
+from semantic import widen_tables, ruled_rows
 
 
 def line(text, x, y, r, d):
@@ -48,3 +49,49 @@ class WidenTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RuledRowTests(unittest.TestCase):
+    """A row of a drawn table is one block, its label and all."""
+
+    @staticmethod
+    def ruled(rules, height=300, width=400):
+        """A white panel with a dark rule drawn across it at each y."""
+        page = np.full((height, width), 255, dtype=np.uint8)
+        for y in rules:
+            page[y:y + 2, :] = 20
+        return page
+
+    def test_a_row_is_one_block(self):
+        page = self.ruled([10, 100, 200])
+        lines = [line('Quantity', 20, 30, 120, 50),
+                 line('30 Capsules', 200, 30, 330, 50),
+                 line('Ingredients', 20, 120, 130, 140),
+                 line('Rhodiola Rosea', 200, 120, 350, 140),
+                 line('Dang Gui, Mu Dan Pi, Dan Shen.', 200, 160, 380, 180)]
+        rows = ruled_rows(page, [0, 0, 400, 300], lines)
+        self.assertEqual(len(rows), 2)
+        # The printed row: the full width of the table, rule to rule.
+        self.assertEqual(rows[0]['box'], [0, 11, 400, 100])
+        self.assertIn('Quantity', rows[0]['text'])
+        self.assertIn('30 Capsules', rows[0]['text'])
+        # The second row keeps its label and both lines printed beside it.
+        self.assertIn('Ingredients', rows[1]['text'])
+        self.assertIn('Dang Gui', rows[1]['text'])
+
+    def test_a_gap_inside_a_row_does_not_split_it(self):
+        """The widest gap on this panel is inside a row, not between rows."""
+        page = self.ruled([10, 200, 290])
+        lines = [line('A. Rhodiola', 200, 20, 330, 40),
+                 line('Tension Headache Remedy', 200, 150, 380, 170),
+                 line('Capsules: take 3 a day.', 200, 230, 380, 250)]
+        rows = ruled_rows(page, [0, 0, 400, 300], lines)
+        self.assertEqual(len(rows), 2)
+        self.assertIn('A. Rhodiola', rows[0]['text'])
+        self.assertIn('Tension Headache Remedy', rows[0]['text'])
+
+    def test_a_panel_with_no_rules_is_left_alone(self):
+        page = np.full((300, 400), 255, dtype=np.uint8)
+        lines = [line('Niacin (B3) 16mg', 20, 30, 300, 50),
+                 line('Biotin 50ug 100', 20, 60, 300, 80)]
+        self.assertEqual(ruled_rows(page, [0, 0, 400, 300], lines), [])
