@@ -138,12 +138,28 @@ def region_blocks(regions,lines):
     blocks=[]
     for index,members in buckets.items():
         members.sort(key=lambda l:(l['box'][1],l['box'][0]))
-        text='\n'.join(l['text'] for l in members)
-        label=category(text) or ('Barcode' if BARCODE.match(text.replace('\n',' '))
-                                 else 'Other text')
-        blocks.append((dict(label=label,box=bounds([l['box'] for l in members]),text=text),
-                       panels[index]))
+        for part,label in sections_within(members):
+            text='\n'.join(l['text'] for l in part)
+            label=label or ('Barcode' if BARCODE.match(text.replace('\n',' '))
+                            else 'Other text')
+            blocks.append((dict(label=label,box=bounds([l['box'] for l in part]),text=text),
+                           panels[index]))
     return blocks,leftover
+
+def sections_within(members):
+    """Start a new block where a printed heading opens a different section.
+
+    A region can hold several bullets, and a line break alone is no reason to
+    split: only a heading for another kind of information is.
+    """
+    parts=[]
+    for line in members:
+        label=category(line['text'])
+        if parts and (label is None or label==parts[-1][1]):
+            parts[-1][0].append(line)
+            continue
+        parts.append(([line],label))
+    return [(part,label) for part,label in parts]
 
 def rejoin(blocks,settled):
     """Fold a stray remainder back into the section that took its region."""

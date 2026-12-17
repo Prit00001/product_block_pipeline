@@ -22,7 +22,10 @@ HEADINGS={
  'Contact':r'www\.|https?://|contact us|customer cent(?:er|re)',
  'Pack description':r'packing material|inner backing material',
 }
-PATTERNS=[(label,re.compile(r'^\W*(?:'+pattern+r')\b',re.I)) for label,pattern in HEADINGS.items()]
+# This OCR often drops the space between printed words ("Customercenter",
+# "Innerbackingmaterial"), so a heading must match with or without it.
+PATTERNS=[(label,re.compile(r'^\W*(?:'+pattern.replace(' ',r'\s*')+r')\b',re.I))
+          for label,pattern in HEADINGS.items()]
 MEASUREMENT=re.compile(r'^\s*\d[\d,.]*\s*(?:mg|μg|µg|mcg|kcal|%|g\b)',re.I)
 
 def category(t):
