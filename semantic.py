@@ -26,7 +26,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r2'
+REVISION = 'r3'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -201,6 +201,9 @@ def visual_blocks(regions,lines,taken):
     return blocks
 
 HEADING_LINE=re.compile(r'.{2,60}:\s*$')
+# A web address or an email is a value, not an announcement. It may well name
+# a section, but nothing is printed beneath it that it introduces.
+VALUE_LINE=re.compile(r'^\W*(?:https?://|www\.|\S+@\S+\.)',re.I)
 # What a heading may introduce: running text, never another title. A title
 # belongs to whatever it titles, and a panel's title belongs to the panel.
 BODY_REGIONS=TEXT_REGIONS-{'paragraph_title','header','footer'}
@@ -218,8 +221,11 @@ def fold_headings(regions,lines):
     """
     def text_of(box):
         return ' '.join(l['text'] for l in lines if inside(l['box'],box)).strip()
-    announces=[bool(t) and bool(HEADING_LINE.match(t) or category(t))
-               for t in (text_of(box) for box,_,_ in regions)]
+    # Only printed text introduces anything. A panel or a picture never does,
+    # and letting one try costs it its own class when the two are joined.
+    announces=[kind in TEXT_REGIONS and bool(t) and not VALUE_LINE.match(t)
+               and bool(HEADING_LINE.match(t) or category(t))
+               for (box,kind,_),t in ((r,text_of(r[0])) for r in regions)]
     merged,taken=[],set()
     for i,(box,name,score) in enumerate(regions):
         if i in taken:
@@ -238,9 +244,11 @@ def fold_headings(regions,lines):
         if body is None:
             merged.append((box,name,score)); continue
         other,kind,_=regions[body]
-        # It has to be a paragraph, close under the line, and not itself a
-        # heading: a heading introduces a body, never another heading.
-        if kind not in BODY_REGIONS or announces[body] or other[1]-box[3]>tall*.6:
+        # It has to be running text, close under the line. Whether it reads
+        # like a heading is not the test: plenty of body text opens with a
+        # phrase the matcher knows, such as "Do not exceed the stated dose".
+        # The model's own class is what says this is a paragraph.
+        if kind not in BODY_REGIONS or other[1]-box[3]>tall*.6:
             merged.append((box,name,score)); continue
         other_score=regions[body][2]
         taken.add(body)
