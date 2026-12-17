@@ -27,7 +27,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r5'
+REVISION = 'r6'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -235,20 +235,25 @@ HEADING_LINE=re.compile(r'.{2,60}:\s*$')
 # A web address or an email is a value, not an announcement. It may well name
 # a section, but nothing is printed beneath it that it introduces.
 VALUE_LINE=re.compile(r'^\W*(?:https?://|www\.|\S+@\S+\.)',re.I)
+# "Expiration:Please see the mark" — a label and its value on one line. It
+# opens a section of its own even when the OCR has chewed the first word.
+LABELLED=re.compile(r'^\W*[^\n:]{2,40}:\s*\S')
 # What a heading may introduce: running text, never another title. A title
 # belongs to whatever it titles, and a panel's title belongs to the panel.
 BODY_REGIONS=TEXT_REGIONS-{'paragraph_title','header','footer'}
 
-def fold_headings(regions,lines):
-    """Join a heading to the text it introduces.
+def fold_headings(regions,lines,width=None,height=None):
+    """Join a heading to everything it introduces, down to the next heading.
 
-    A heading printed on its own line comes back as a region of its own, so
-    one block per region tears "SUGGESTED USE:" off the sentence beneath it.
-    A heading belongs with what it introduces, so fold the two together.
+    A section on a label is a heading and all the text printed under it: every
+    paragraph, every numbered step, both columns of a two-column list. It ends
+    where the next heading begins and nowhere else, so a heading that takes
+    only the paragraph directly beneath it leaves the rest of its own section
+    scattered into blocks that name nothing.
 
-    Only a line that announces something is folded: one that names a known
-    section or ends in a colon. A line that merely sits above another, such
-    as a web address over a postal one, is left where it is.
+    Only a line that announces something starts a section: one that names a
+    known section or ends in a colon. A line that merely sits above another,
+    such as a web address over a postal one, is left where it is.
     """
     def text_of(box):
         return ' '.join(l['text'] for l in lines if inside(l['box'],box)).strip()
@@ -257,34 +262,63 @@ def fold_headings(regions,lines):
     announces=[kind in TEXT_REGIONS and bool(t) and not VALUE_LINE.match(t)
                and bool(HEADING_LINE.match(t) or category(t))
                for (box,kind,_),t in ((r,text_of(r[0])) for r in regions)]
+    # What ends a section. A title the model marked as one, or a line that
+    # labels its own value. Not wording alone: plenty of body text opens with
+    # a phrase the matcher knows ("Do not exceed the stated dose"), and
+    # treating that as a heading cuts a section off at its first sentence.
+    opens=[a and (kind not in BODY_REGIONS or bool(HEADING_LINE.match(first)))
+           or bool(LABELLED.match(first))
+           for (a,(box,kind,_),first) in
+           ((announces[i],regions[i],text_of(regions[i][0]).split('\n')[0])
+            for i in range(len(regions)))]
+    # Read the label the way it is printed. Taking the regions in whatever
+    # order the model listed them lets a heading claim a region already given
+    # out, which prints that text twice.
+    order=sorted(range(len(regions)),key=lambda i:(regions[i][0][1],regions[i][0][0]))
+    if width is None:
+        width=max((r[0][2] for r in regions),default=0)
+    if height is None:
+        height=max((r[0][3] for r in regions),default=0)
+    # A column break is a small step across the page; the picture printed
+    # beside the panel is a long way off. Anything further than this is not
+    # part of the section, whatever height it sits at.
+    reach=width*.025
+    # A section's parts are printed one under the next. The step is measured
+    # to whatever was printed last, picture included, so a row of pictograms
+    # between a heading and its steps bridges the two instead of ending the
+    # section.
+    drop=height*.012
     merged,taken=[],set()
-    for i,(box,name,score) in enumerate(regions):
+    for at,i in enumerate(order):
         if i in taken:
             continue
+        box,name,score=regions[i]
         if not announces[i]:
             merged.append((box,name,score)); continue
-        tall=box[3]-box[1]
-        # Whatever is printed next, directly under this line. Reaching past it
-        # for a better fit would let a heading claim a paragraph that already
-        # has one of its own.
-        below=[j for j,(other,_,_) in enumerate(regions)
-               if j!=i and j not in taken and other[1]>=box[1]+tall*.5
-               and min(box[2],other[2])-max(box[0],other[0])
-                   >=.6*min(box[2]-box[0],other[2]-other[0])]
-        body=min(below,key=lambda j:regions[j][0][1],default=None)
-        if body is None:
+        grown,worst,body,last=list(box),score,[],box[3]
+        for j in order[at+1:]:
+            if j in taken:
+                continue
+            if opens[j]:
+                break
+            other,kind,other_score=regions[j]
+            if other[1]-last>drop:
+                break
+            last=max(last,other[3])
+            # A panel, a picture or a title of its own is not this section's
+            # text. Passing over one leaves it where it is: a pictogram
+            # printed between a heading and its steps still falls inside the
+            # box that ends up around them.
+            if kind not in BODY_REGIONS:
+                continue
+            if other[0]-grown[2]>reach or grown[0]-other[2]>reach:
+                continue
+            taken.add(j); body.append(j)
+            grown=bounds([grown,list(other)]); worst=min(worst,other_score)
+        if not body:
             merged.append((box,name,score)); continue
-        other,kind,_=regions[body]
-        # It has to be running text, close under the line. Whether it reads
-        # like a heading is not the test: plenty of body text opens with a
-        # phrase the matcher knows, such as "Do not exceed the stated dose".
-        # The model's own class is what says this is a paragraph.
-        if kind not in BODY_REGIONS or other[1]-box[3]>tall*.6:
-            merged.append((box,name,score)); continue
-        other_score=regions[body][2]
-        taken.add(body)
-        # The pair is only as certain as its weaker half.
-        merged.append((bounds([list(box),list(other)]),kind,min(score,other_score)))
+        # The section is only as certain as its weakest part.
+        merged.append((grown,regions[body[-1]][1],worst))
     return merged
 
 def region_blocks(regions,lines):
@@ -404,7 +438,14 @@ def detect(image,use_vlm=True):
     lines=recognize(rgb)
     blocks=name_the_product(group(image,rgb,lines,use_vlm),lines,image.size[1])
     for block in blocks:
-        read=[l['score'] for l in lines if inside(l['box'],block['box'])]
+        covered=sorted((l for l in lines if inside(l['box'],block['box'])),
+                       key=lambda l:(l['box'][1],l['box'][0]))
+        # Say what the box actually encloses. A box that grew to cover a whole
+        # section kept the heading's few words as its text, so the section read
+        # as empty however much print it held.
+        if covered:
+            block['text']='\n'.join(l['text'] for l in covered)
+        read=[l['score'] for l in covered]
         # A block the rules built has no region behind it, so it carries only
         # how well its text was read; one the layout model found carries both.
         block['textScore']=round(sum(read)/len(read),3) if read else None

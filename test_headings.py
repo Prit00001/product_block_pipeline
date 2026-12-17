@@ -34,6 +34,41 @@ class FoldTests(unittest.TestCase):
         self.assertEqual(folded[0][0], [290, 5, 510, 42])
         self.assertEqual(folded[1][0], [90, 55, 710, 145])
 
+    def test_a_heading_takes_every_paragraph_of_its_section(self):
+        """A section is the heading and all of it, not its first sentence."""
+        lines = [line('EFFICACY:', 10, 28, 300, 500),
+                 line('It removes dead and dry skin from your foot.', 32, 60),
+                 line('It also improves vitality during the dry season.', 62, 90)]
+        regions = self.regions_for([([290, 5, 510, 30], 'paragraph_title'),
+                                    ([90, 31, 710, 61], 'text'),
+                                    ([90, 61, 710, 92], 'text')])
+        folded = fold_headings(regions, lines, 760, 760)
+        self.assertEqual(len(folded), 1)
+        self.assertEqual(folded[0][0], [90, 5, 710, 92])
+
+    def test_a_heading_takes_both_columns_of_its_list(self):
+        """Six cautions printed in two columns are one section."""
+        lines = [line('CAUTIONS:', 10, 28, 100, 200),
+                 line('1. For external use only.', 32, 50, 100, 300),
+                 line('2. Do not use on sunburnt skin.', 32, 50, 320, 600)]
+        regions = self.regions_for([([95, 5, 205, 30], 'paragraph_title'),
+                                    ([95, 31, 305, 52], 'text'),
+                                    ([315, 31, 605, 52], 'text')])
+        folded = fold_headings(regions, lines, 760, 760)
+        self.assertEqual(len(folded), 1)
+        self.assertEqual(folded[0][0], [95, 5, 605, 52])
+
+    def test_a_section_ends_at_a_labelled_line(self):
+        """"Telephone:" opens something of its own, whatever class it has."""
+        lines = [line('CAUTIONS:', 10, 28, 100, 200),
+                 line('Always consult your doctor.', 32, 50),
+                 line('Telephone:', 54, 72, 100, 200)]
+        regions = self.regions_for([([95, 5, 205, 30], 'paragraph_title'),
+                                    ([95, 31, 705, 52], 'text'),
+                                    ([95, 53, 205, 74], 'text')])
+        folded = fold_headings(regions, lines, 760, 760)
+        self.assertEqual(len(folded), 2)
+
     def test_a_panel_keeps_its_own_title(self):
         """A paragraph above a table must not claim the table's title."""
         lines = [line('Packing material: glass bottle', 10, 40),
