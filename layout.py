@@ -6,14 +6,14 @@ from detector import bounds
 from ingredients import HOLDER, LICENCE, ingredient_label, ingredient_spans
 
 HEADINGS={
- 'Directions': r'suggested (?:use|intake)|recommended (?:intake|dose|use)|directions|how to use|dosage|method of (?:intake|use)',
- 'Ingredients':r'(?:active |other |full )?ingredients?',
+ 'Directions': r'suggested (?:use|intake)|recommended (?:intake|dose|use)|directions|how to use|dosage|method of (?:intake|use)|take (?:one|two|1|2|a) (?:tablet|capsule|softgel)|adults? and children over',
+ 'Ingredients':r'(?:active |other |full )?ingredients?|each (?:tablet|capsule|softgel|serving|sachet) (?:contains|provides)',
  'Allergens':r'allergen(?:s| information| advice| warning)?|contains(?=\s*:)',
- 'Storage':r'storage|store in|keep refrigerated|precautions? for storage',
- 'Date and batch':r'expiry|best before|batch (?:no|number)|expiration',
- 'Warnings':r'caution|warnings?|precautions?|food supplements should not|precautions? for intake',
- 'Address':r'manufactured (?:in .*? )?for|manufactured by|distributed by|imported by',
- 'Composition table':r'nutrition(?:al)?\s*(?:facts|information|values)|supplement facts|product information|typical values',
+ 'Storage':r'storage|store in|keep refrigerated|precautions? for storage|(?:medicines|this) should not be disposed|dispose of',
+ 'Date and batch':r'expiry|best before|batch (?:no|number)|expiration|lot (?:no|number)|mfg\.? ?date|exp\.? ?date|use by',
+ 'Warnings':r'caution|warnings?|precautions?|food supplements should not|precautions? for intake|do not exceed|do not use (?:if|after)|keep out of (?:the )?(?:sight and )?reach|reporting of side effects|side effects|if symptoms persist|stop use|seek medical|consult your (?:doctor|physician|pharmacist)',
+ 'Address':r'manufactured (?:in .*? )?for|manufactured by|distributed by|imported by|manufacturers?|distributors?|packed (?:by|for)|marketed by|imported for',
+ 'Composition table':r'nutrition(?:al)?\s*(?:facts|information|values)|supplement facts|product information|typical values|amount per|per 100\s*(?:g|ml)\b',
  'Audience':r'who is this for',
  'Formulation':r'what is',
  'Benefit claims':r'why is|(?:key )?benefits',
@@ -24,10 +24,11 @@ HEADINGS={
 }
 # This OCR often drops the space between printed words ("Customercenter",
 # "Innerbackingmaterial"), so a heading must match with or without it.
-# This OCR often drops the space between printed words ("Customercenter",
-# "Manufactured byPocheon"), so a heading must match with or without it, and
-# may be followed straight away by the next capitalised word.
-PATTERNS=[(label,re.compile(r'^\W*(?:'+pattern.replace(' ',r'\s*')+r')(?!(?-i:[a-z]))',re.I))
+# This OCR drops the spaces between printed words, so a heading must match
+# with or without them ("Customercenter", "Directionsforuse:") and may run
+# straight into the sentence it introduces. Nothing may follow the heading,
+# because on a real label the word after it is the text it heads.
+PATTERNS=[(label,re.compile(r'^\W*(?:'+pattern.replace(' ',r'\s*')+r')',re.I))
           for label,pattern in HEADINGS.items()]
 MEASUREMENT=re.compile(r'^\s*\d[\d,.]*\s*(?:mg|μg|µg|mcg|kcal|%|g\b)',re.I)
 
