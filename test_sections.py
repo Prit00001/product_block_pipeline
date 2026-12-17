@@ -120,3 +120,30 @@ class CentredHeadingTests(unittest.TestCase):
         (_, ids), = borderless_tables(lines)
         rows = table_rows([lines[i] for i in sorted(ids)])
         self.assertEqual(len(rows), 4)
+
+
+class HeadingSplitTests(unittest.TestCase):
+    """A line break alone must not open a block; a new heading must."""
+
+    def test_new_heading_opens_a_block_and_a_wrap_does_not(self):
+        from semantic import sections_within
+        members = [
+            line('Packing material:glass bottle,', 20, 10, 300),
+            line('Innerbackingmaterial:polyethylene+polypropylene', 20, 30, 420),
+            line('Customercenter:82-31-533-3453', 20, 50, 300),
+        ]
+        parts = sections_within(members)
+        self.assertEqual([label for _, label in parts],
+                         ['Pack description', 'Contact'])
+        self.assertEqual([len(part) for part, _ in parts], [2, 1])
+
+    def test_unlabelled_wraps_stay_with_their_heading(self):
+        from semantic import sections_within
+        members = [
+            line('Precaution for intake :Those with diathesis such as', 20, 10, 430),
+            line('allergy should check the ingredients before taking.', 20, 30, 430),
+            line('need to be careful in taking.', 20, 50, 250),
+        ]
+        parts = sections_within(members)
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(parts[0][1], 'Warnings')

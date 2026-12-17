@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
-from semantic import detect, recognize, LABELS, ENGINE
+from semantic import detect, deskew, recognize, LABELS, ENGINE
 from feedback import correction_examples, apply_examples
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -135,6 +135,8 @@ def process(data,name,directory,background=False,mode="vision",batch=None,batch_
             im=ImageOps.exif_transpose(src).convert('RGBA')
             base=Image.new('RGB',im.size,'white')
             base.paste(im,mask=im.getchannel('A'))
+            # Store the flattened label: every box refers to the saved image.
+            base=deskew(base)
     except (ValueError,OSError,Image.DecompressionBombError): raise HTTPException(422,'Use a JPEG, PNG or WebP up to 24 megapixels')
     inferred=[] if background else detect(base,use_vlm=mode=="vision")
     blocks,count=learn(base,inferred,directory) if not background else ([],0)
@@ -373,7 +375,7 @@ def source():
     files = (
         'README.md', 'requirements.txt', 'app.py', 'index.html', 'detector.py',
         'feedback.py', 'ingredients.py', 'layout.py', 'sections.py', 'semantic.py',
-        'test_feedback.py', 'test_sections.py', '.gitignore',
+        'test_deskew.py', 'test_feedback.py', 'test_sections.py', '.gitignore',
     )
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED) as archive:

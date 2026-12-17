@@ -1,6 +1,7 @@
 """Ground vision-language grouping in PaddleOCR text detections."""
 import base64
 import io
+import math
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ from functools import lru_cache
 
 import cv2
 import numpy as np
+from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 from rapid_layout import ModelType, RapidLayout
 from rapid_layout.utils.typings import RapidLayoutInput
@@ -28,6 +30,83 @@ LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand'
 def reader():
     cv2.setNumThreads(1)
     return RapidOCR(intra_op_num_threads=int(os.environ.get('BLOCK_OCR_THREADS','2')), inter_op_num_threads=1)
+
+def baselines(rgb):
+    """Detected text segments as (midpoint, unit direction) pairs."""
+    found,_=reader()(np.ascontiguousarray(rgb[:,:,::-1]),use_det=True,use_cls=False,use_rec=False)
+    segments=[]
+    for quad in found or []:
+        p=np.array(quad,dtype=float)
+        step=p[1]-p[0]
+        length=float(np.hypot(*step))
+        if length>60:
+            segments.append(((p[0]+p[1]+p[2]+p[3])/4,step/length))
+    return segments
+
+def rectify(rgb):
+    """Flatten a label photographed at an angle.
+
+    Text lines printed parallel on a flat face meet at one vanishing point once
+    the face is seen in perspective, so their own slopes locate it. Sending that
+    point back to infinity makes the lines parallel again, and the remaining
+    shared tilt comes out in the same warp. A square-on photograph puts the
+    point near infinity already and is left untouched.
+    """
+    segments=baselines(rgb)
+    H=flatten_transform(segments,rgb.shape[1],rgb.shape[0])
+    if H is None:
+        return rgb
+    corners=cv2.perspectiveTransform(
+        np.array([[0,0],[rgb.shape[1],0],[rgb.shape[1],rgb.shape[0]],[0,rgb.shape[0]]],
+                 dtype=float).reshape(-1,1,2),H).reshape(-1,2)
+    (x0,y0),(x1,y1)=corners.min(0),corners.max(0)
+    out_w,out_h=int(round(x1-x0)),int(round(y1-y0))
+    H=np.array([[1,0,-x0],[0,1,-y0],[0,0,1]])@H
+    if not (0<out_w<8000 and 0<out_h<8000):
+        return rgb
+    return cv2.warpPerspective(rgb,H,(out_w,out_h),flags=cv2.INTER_CUBIC,
+                               borderMode=cv2.BORDER_CONSTANT,borderValue=(255,255,255))
+
+def flatten_transform(segments,w,h):
+    """Homography that makes printed text lines parallel and level, or None."""
+    if len(segments)<8:
+        return None
+    normals=np.array([[-d[1],d[0]] for _,d in segments])
+    offsets=np.array([n@p for n,(p,_) in zip(normals,segments)])
+    # Parallel lines meet only at infinity, which leaves this system rank
+    # deficient; least squares would answer with an arbitrary finite point.
+    spread=np.linalg.svd(normals,compute_uv=False)
+    if spread[-1]<=.02*spread[0]:
+        return None
+    point,*_=np.linalg.lstsq(normals,offsets,rcond=None)
+    if not np.all(np.isfinite(point)) or np.hypot(*point)>60*max(w,h):
+        return None
+    scale_sq=float(point[0]**2+point[1]**2)
+    if scale_sq<=0:
+        return None
+    H=np.array([[1,0,0],[0,1,0],[-point[0]/scale_sq,-point[1]/scale_sq,1]],dtype=float)
+    ends=np.array([[p,p+d*40] for p,d in segments],dtype=float).reshape(-1,1,2)
+    moved=cv2.perspectiveTransform(ends,H).reshape(-1,2,2)
+    step=moved[:,1]-moved[:,0]
+    tilt=math.radians(float(np.median(np.degrees(np.arctan2(step[:,1],step[:,0])))))
+    H=np.array([[math.cos(-tilt),-math.sin(-tilt),0],
+                [math.sin(-tilt),math.cos(-tilt),0],[0,0,1]])@H
+    box=cv2.perspectiveTransform(
+        np.array([[0,0],[w,0],[w,h],[0,h]],dtype=float).reshape(-1,1,2),H).reshape(-1,2)
+    (bx0,by0),(bx1,by1)=box.min(0),box.max(0)
+    # ponytail: cap growth at 2.2x so a bad fit cannot explode the canvas.
+    zoom=min(1.0,2.2*w/max(bx1-bx0,1e-6),2.2*h/max(by1-by0,1e-6))
+    return np.array([[zoom,0,0],[0,zoom,0],[0,0,1]])@H
+
+def deskew(image):
+    """Return the label flattened, so a block's box can hug its text."""
+    if os.environ.get('BLOCK_DESKEW')=='0':
+        return image
+    try:
+        return Image.fromarray(rectify(np.asarray(image.convert('RGB'))))
+    except Exception:
+        logging.warning('Could not flatten the label; using it as photographed',exc_info=True)
+        return image
 
 def inside(box, outer):
     x,y,r,d=box
@@ -138,12 +217,28 @@ def region_blocks(regions,lines):
     blocks=[]
     for index,members in buckets.items():
         members.sort(key=lambda l:(l['box'][1],l['box'][0]))
-        text='\n'.join(l['text'] for l in members)
-        label=category(text) or ('Barcode' if BARCODE.match(text.replace('\n',' '))
-                                 else 'Other text')
-        blocks.append((dict(label=label,box=bounds([l['box'] for l in members]),text=text),
-                       panels[index]))
+        for part,label in sections_within(members):
+            text='\n'.join(l['text'] for l in part)
+            label=label or ('Barcode' if BARCODE.match(text.replace('\n',' '))
+                            else 'Other text')
+            blocks.append((dict(label=label,box=bounds([l['box'] for l in part]),text=text),
+                           panels[index]))
     return blocks,leftover
+
+def sections_within(members):
+    """Start a new block where a printed heading opens a different section.
+
+    A region can hold several bullets, and a line break alone is no reason to
+    split: only a heading for another kind of information is.
+    """
+    parts=[]
+    for line in members:
+        label=category(line['text'])
+        if parts and (label is None or label==parts[-1][1]):
+            parts[-1][0].append(line)
+            continue
+        parts.append(([line],label))
+    return [(part,label) for part,label in parts]
 
 def rejoin(blocks,settled):
     """Fold a stray remainder back into the section that took its region."""
