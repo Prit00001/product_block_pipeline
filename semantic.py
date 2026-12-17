@@ -26,7 +26,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r3'
+REVISION = 'r4'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -153,6 +153,36 @@ def covered(box,outer):
     wide=min(r,outer[2])-max(x,outer[0])
     tall=min(d,outer[3])-max(y,outer[1])
     return max(0,wide)*max(0,tall)/max(1,(r-x)*(d-y))
+
+COLUMN_VALUE=re.compile(r'^[\s<>~=]*(?:\d[\d.,]*\s*(?:%|mg|µg|\u03bcg|mcg|g|kg|ml|l|kj|kcal|iu)?'
+                        r'|%?\s*(?:nrv|ri|dv|gda)\s*[*\u2020\u2021]?)\s*\*?$',re.I)
+
+def widen_tables(tables,lines,taken):
+    """Take a stray column of figures back into the panel it belongs to.
+
+    The panel the layout model finds is often narrower than the printed one,
+    leaving the %NRV or %RI column just outside it. Those figures are the
+    amounts for the rows they sit beside, so they belong in the panel and not
+    in a block of their own. A barcode can sit beside a panel too, so only
+    figures printed close to its edge are taken, never whatever is furthest
+    across the label.
+    """
+    for table in tables:
+        x,y,r,d=table['box']
+        width=max(1,r-x)
+        reach=.3*width
+        column=[l for l in lines
+                if not inside(l['box'],table['box'])
+                and l['box'][1]>=y-2 and l['box'][3]<=d+2
+                and not any(inside(l['box'],b['box']) for b in taken)
+                and COLUMN_VALUE.match(l['text'].strip())
+                and (0<=l['box'][0]-r<=reach or 0<=x-l['box'][2]<=reach)]
+        if len(column)>1:
+            table['box']=bounds([table['box']]+[l['box'] for l in column])
+            table['text']='\n'.join(m['text'] for m in sorted(
+                (l for l in lines if inside(l['box'],table['box'])),
+                key=lambda l:(l['box'][1],l['box'][0])))
+    return tables
 
 def framed_tables(regions,lines):
     """Locate printed composition panels, with their title and footnote strips."""
@@ -376,6 +406,9 @@ def group(image,rgb,lines,use_vlm=True):
         tables.append(frame or block)
         covered.update(ids)
     tables.extend(frame for frame in framed if not any(inside(frame['box'], table['box']) or inside(table['box'], frame['box']) for table in tables))
+    # A figure printed beside a row is that row's amount, not a block of its own.
+    visual=[dict(box=box) for box,name,_ in regions if name in VISUAL_REGIONS]
+    tables=widen_tables(tables, lines, fixed+visual)
     for table in tables:
         members = [l for l in lines if inside(l['box'], table['box'])]
         children = table_rows(members) if len(members) > 2 else []
