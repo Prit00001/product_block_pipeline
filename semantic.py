@@ -27,7 +27,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r6'
+REVISION = 'r7'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -259,18 +259,41 @@ def fold_headings(regions,lines,width=None,height=None):
         return ' '.join(l['text'] for l in lines if inside(l['box'],box)).strip()
     # Only printed text introduces anything. A panel or a picture never does,
     # and letting one try costs it its own class when the two are joined.
+    # A title is a heading because the model read it as one. Requiring the
+    # wording to match as well threw away every numbered section a medicine
+    # leaflet prints: "4. Possible side effects" ends in no colon and names
+    # nothing the matcher knows, so its section was never built at all.
     announces=[kind in TEXT_REGIONS and bool(t) and not VALUE_LINE.match(t)
-               and bool(HEADING_LINE.match(t) or category(t))
+               and bool(kind=='paragraph_title' or HEADING_LINE.match(t)
+                        or category(t))
                for (box,kind,_),t in ((r,text_of(r[0])) for r in regions)]
     # What ends a section. A title the model marked as one, or a line that
     # labels its own value. Not wording alone: plenty of body text opens with
     # a phrase the matcher knows ("Do not exceed the stated dose"), and
     # treating that as a heading cuts a section off at its first sentence.
-    opens=[a and (kind not in BODY_REGIONS or bool(HEADING_LINE.match(first)))
-           or bool(LABELLED.match(first))
-           for (a,(box,kind,_),first) in
-           ((announces[i],regions[i],text_of(regions[i][0]).split('\n')[0])
-            for i in range(len(regions)))]
+    # A colon ends a heading, but it also ends the label on a line that
+    # carries its own value, and a label is part of the section it sits in.
+    # "Adults and children over 16 years:" opens a region seven lines long,
+    # all of it the dose it introduces, so the colon there starts nothing.
+    # A line standing alone as its whole region is a heading; one followed by
+    # the text it labels is a body.
+    def printed(box):
+        return sorted((l for l in lines if inside(l['box'],box)),
+                      key=lambda l:(l['box'][1],l['box'][0]))
+    def opener(i):
+        box,kind,_=regions[i]
+        if announces[i] and kind not in BODY_REGIONS:
+            return True
+        rows=printed(box)
+        # A line standing alone as its whole region is a heading. One
+        # followed by the text it labels is a body: "Adults and children
+        # over 16 years:" heads seven lines of the dose it introduces, so
+        # the colon there starts no section.
+        if not rows or len(rows)>2:
+            return False
+        first=rows[0]['text'].strip()
+        return bool(HEADING_LINE.match(first) or LABELLED.match(first))
+    opens=[opener(i) for i in range(len(regions))]
     # Read the label the way it is printed. Taking the regions in whatever
     # order the model listed them lets a heading claim a region already given
     # out, which prints that text twice.

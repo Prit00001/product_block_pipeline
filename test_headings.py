@@ -69,6 +69,30 @@ class FoldTests(unittest.TestCase):
         folded = fold_headings(regions, lines, 760, 760)
         self.assertEqual(len(folded), 2)
 
+    def test_a_label_followed_by_its_own_text_is_not_a_heading(self):
+        """"Adults and children over 16 years:" heads the dose, in one region.
+
+        The colon ends a label, not a section, when the region goes on to
+        carry the text the label introduces.
+        """
+        lines = [line('Dosage', 10, 28, 100, 200),
+                 line('Adults and children over 16 years:', 32, 50),
+                 line('1 to 3 tablets every 4 hours.', 52, 70),
+                 line('Elderly: a lower dose is advised.', 72, 90)]
+        regions = self.regions_for([([95, 5, 205, 30], 'paragraph_title'),
+                                    ([95, 31, 705, 92], 'text')])
+        folded = fold_headings(regions, lines, 760, 760)
+        self.assertEqual(len(folded), 1)
+        self.assertEqual(folded[0][0], [95, 5, 705, 92])
+
+    def test_a_title_the_model_marked_is_a_heading(self):
+        """"4. Possible side effects" ends in no colon and names nothing."""
+        lines = [line('4. Possible side effects', 10, 28, 100, 300),
+                 line('Like all medicines, this one can cause side effects.', 32, 50)]
+        regions = self.regions_for([([95, 5, 305, 30], 'paragraph_title'),
+                                    ([95, 31, 705, 52], 'text')])
+        self.assertEqual(len(fold_headings(regions, lines, 760, 760)), 1)
+
     def test_a_panel_keeps_its_own_title(self):
         """A paragraph above a table must not claim the table's title."""
         lines = [line('Packing material: glass bottle', 10, 40),
