@@ -27,7 +27,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r8'
+REVISION = 'r9'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -184,6 +184,30 @@ def widen_tables(tables,lines,taken):
                 (l for l in lines if inside(l['box'],table['box'])),
                 key=lambda l:(l['box'][1],l['box'][0])))
     return tables
+
+def reread(image,regions,lines,scale=4):
+    """Read again, closer, the regions the first pass came back empty on.
+
+    Text printed small on a curved tube can be too few pixels across for the
+    reader to see at all, while the layout model still finds the block it
+    sits in. Reading the whole label again changes nothing -- the reader
+    already had it at that size -- so only the empty regions are read, and
+    enlarged.
+    """
+    found=[]
+    for box,name,_ in regions:
+        x,y,r,d=box
+        if (name not in TEXT_REGIONS or r-x<20 or d-y<10
+                or any(inside(l['box'],box) for l in lines)):
+            continue
+        crop=image.crop((x,y,r,d))
+        big=crop.resize((crop.width*scale,crop.height*scale),Image.LANCZOS)
+        for l in recognize(np.asarray(big)):
+            a,b,c,e=l['box']
+            found.append(dict(l,box=[x+a//scale,y+b//scale,
+                                     x+c//scale,y+e//scale]))
+    return found
+
 
 def ruled_rows(gray,box,lines):
     """Split a drawn table into the rows its printed rules mark out.
@@ -519,15 +543,39 @@ def detect(image,use_vlm=True):
     return blocks
 
 def group(image,rgb,lines,use_vlm=True):
+    found = layout_regions(rgb)
+    empty = [r for r in found if r[1] in TEXT_REGIONS
+             and not any(inside(l['box'],r[0]) for l in lines)]
+    # Only where the reader plainly failed. One region it missed is ordinary;
+    # most of the label's text regions coming back empty means the print was
+    # too small for it to see, and those are worth reading again enlarged.
+    faint = []
+    if len(empty)>1 and len(empty)>=sum(r[1] in TEXT_REGIONS for r in found)/2:
+        rescued = reread(image,found,lines)
+        lines = sorted(lines+rescued,key=lambda l:(l['box'][1],l['box'][0]))
+        # The reader failed on this label, so the printed block is the one
+        # the layout model found, not the hull of the few words that came
+        # back: a warning the reader caught four words of still covers the
+        # paragraph those words were printed in. A region it read nothing
+        # at all in is a block too, with its text left empty.
+        faint = [dict(box=list(box),label='Other text',confidence=None,
+                      text='\n'.join(l['text'] for l in rescued
+                                     if inside(l['box'],box)))
+                 for box,name,_ in empty]
     printed = list(lines)
     # Lock explicit sections before passing ambiguous regions to the VLM.
     spans = ingredient_spans(lines) + medicine_sections(lines)
     spans.extend(medicine_identity(lines, spans))
     covered = {i for _, ids in spans for i in ids}
     fixed = [block for block, _ in spans]
-    lines = [line for i, line in enumerate(lines) if i not in covered]
+    fixed.extend(f for f in faint
+                 if not any(inside(f['box'],b['box']) for b in fixed))
+    # A rescued region holds its own words: without this the few scraps the
+    # reader caught form a second block inside the first.
+    lines = [line for i, line in enumerate(lines) if i not in covered
+             and not any(inside(line['box'],f['box']) for f in faint)]
 
-    regions = fold_headings(layout_regions(rgb), lines)
+    regions = fold_headings(found, lines)
     framed = [t for t in framed_tables(regions, lines)
               if not any(inside(b['box'], t['box']) for b in fixed)]
     spans = borderless_tables(lines)
