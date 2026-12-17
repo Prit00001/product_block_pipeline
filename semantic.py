@@ -8,6 +8,7 @@ import os
 import re
 import urllib.request
 from functools import lru_cache
+from statistics import median
 
 import cv2
 import numpy as np
@@ -26,7 +27,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r4'
+REVISION = 'r5'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -371,11 +372,37 @@ OCR [id, normalized box, text]: """+json.dumps(entries,ensure_ascii=False)
     if message['finish_reason']=='length': raise ValueError('Model output exceeded the response budget')
     return json.loads(message['message']['content'])['groups']
 
+def name_the_product(blocks,lines,height):
+    """Label the product's name: the big print near the top of the label.
+
+    No wording identifies it, so size and position are all there is, the same
+    test `layout()` applies to a loose line. It has to run over the finished
+    blocks as well: once panels and headings claim every line, grouping never
+    reaches `layout()`, and a label would come back with no product name at
+    all.
+    """
+    if not lines:
+        return blocks
+    typical=median(l['box'][3]-l['box'][1] for l in lines)
+    big=max(typical*1.8,height*.033)
+    for block in blocks:
+        if block.get('label')!='Other text' or block.get('container'):
+            continue
+        text=(block.get('text') or '').strip()
+        x,y,r,d=block['box']
+        if not text or len(text)>70 or y>=height*.67:
+            continue
+        tall=[l for l in lines if inside(l['box'],block['box'])
+              and l['box'][3]-l['box'][1]>big]
+        if tall:
+            block['label']='Product name'
+    return blocks
+
 def detect(image,use_vlm=True):
     """Blocks for one label, each carrying how sure the models were."""
     rgb=np.asarray(image.convert('RGB'))
     lines=recognize(rgb)
-    blocks=group(image,rgb,lines,use_vlm)
+    blocks=name_the_product(group(image,rgb,lines,use_vlm),lines,image.size[1])
     for block in blocks:
         read=[l['score'] for l in lines if inside(l['box'],block['box'])]
         # A block the rules built has no region behind it, so it carries only
