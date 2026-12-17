@@ -32,6 +32,13 @@ Folder uploads are queued on disk and each selection creates a separate review b
 
 Saving changed blocks records overlapping before and after groups in the current workspace and immediately starts a pass over the unreviewed images in that workspace, so a hand-corrected layout spreads without pressing Apply saved corrections. Subsequent images reuse a correction only when the original labels, OCR text and normalized positions closely match. Boundary changes, labels, merges and splits can transfer. Split or resized boxes use OCR from the destination image when new text must be assigned. Standalone additions and deletions require review on each image. The app does not retrain the model weights. Apply saved corrections to unreviewed images checks completed images in the same workspace and preserves reviewed images.
 
+Each block carries how sure the models were: `confidence` is the layout
+model's score for the region it came from, and `textScore` the mean
+recognition score of its text. A block the rules built has no region behind
+it and shows only the text score; a box you drew yourself shows neither,
+because nothing scored it. The list badge and the outline follow the weaker
+of the two, so the blocks worth checking stand out.
+
 ## Measuring the grouping
 
 `evaluate.py` scores the blocks this pipeline returns against boxes drawn by
