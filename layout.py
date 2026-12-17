@@ -24,7 +24,10 @@ HEADINGS={
 }
 # This OCR often drops the space between printed words ("Customercenter",
 # "Innerbackingmaterial"), so a heading must match with or without it.
-PATTERNS=[(label,re.compile(r'^\W*(?:'+pattern.replace(' ',r'\s*')+r')\b',re.I))
+# This OCR often drops the space between printed words ("Customercenter",
+# "Manufactured byPocheon"), so a heading must match with or without it, and
+# may be followed straight away by the next capitalised word.
+PATTERNS=[(label,re.compile(r'^\W*(?:'+pattern.replace(' ',r'\s*')+r')(?!(?-i:[a-z]))',re.I))
           for label,pattern in HEADINGS.items()]
 MEASUREMENT=re.compile(r'^\s*\d[\d,.]*\s*(?:mg|μg|µg|mcg|kcal|%|g\b)',re.I)
 
