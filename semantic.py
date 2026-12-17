@@ -23,7 +23,11 @@ from sections import (FOOTNOTE, SERVING, TABLE_HEADING, VALUE, borderless_tables
 from layout import category
 
 MODEL = 'Qwen2.5-VL-3B-Instruct'
-ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks'
+# Bump this whenever grouping changes. Stored annotations carry the engine
+# that made them, and Regroup only reprocesses the ones that do not match, so
+# a change that leaves this alone is a change no existing batch ever gets.
+REVISION = 'r2'
+ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
 @lru_cache(maxsize=1)
