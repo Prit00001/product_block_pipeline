@@ -236,7 +236,8 @@ async def upload(request:Request,name:str,background:bool=True,mode:str='vision'
     return await run_in_threadpool(process,data,name,folder(request),background,mode,batch,batch_name,options)
 @app.get('/image/{i}')
 def original(i:str,request:Request):
-    return FileResponse(metadata(request,i).with_suffix('.png'))
+    # Never cached: an edit rewrites the picture under the same address.
+    return FileResponse(metadata(request,i).with_suffix('.png'),headers={'Cache-Control':'no-store'})
 def valid_box(box,width,height):
     if not isinstance(box,list) or len(box)!=4 or not all(type(v)==int for v in box): raise HTTPException(422,'A box is four whole numbers')
     x,y,r,d=box
@@ -255,13 +256,34 @@ async def read_box(i:str,request:Request):
             return read_region(im,box)
     return await run_in_threadpool(run)
 
+def carried(blocks,crop,rotate,size,new_size):
+    """Boxes moved with the picture: cropped, turned clockwise, then scaled."""
+    w,h=size
+    out=[]
+    for b in blocks:
+        x,y,r,d=b['box']
+        if crop:
+            cx,cy,cr,cd=crop
+            x,y,r,d=max(x,cx)-cx,max(y,cy)-cy,min(r,cr)-cx,min(d,cd)-cy
+            if r-x<2 or d-y<2: continue
+        W,H=(crop[2]-crop[0],crop[3]-crop[1]) if crop else (w,h)
+        if rotate==90: x,y,r,d=H-d,x,H-y,r
+        elif rotate==180: x,y,r,d=W-r,H-d,W-x,H-y
+        elif rotate==270: x,y,r,d=y,W-r,d,W-x
+        if rotate in (90,270): W,H=H,W
+        kx,ky=new_size[0]/W,new_size[1]/H
+        box=[max(0,round(x*kx)),max(0,round(y*ky)),min(new_size[0],round(r*kx)),min(new_size[1],round(d*ky))]
+        if box[2]>box[0] and box[3]>box[1]: out.append(dict(b,box=box))
+    return out
+
 @app.post('/edit/{i}')
 async def edit_image(i:str,request:Request):
-    """Crop, turn or clean up a stored label, then annotate it again.
+    """Crop, turn or clean up a stored label.
 
-    The boxes are found afresh on the edited picture rather than carried
-    over: an edit is made because the reader did badly on the old one.
-    The upload as first stored is kept, so Reset can always go back to it.
+    The boxes move with the picture, so a good annotation survives an edit.
+    Only when asked -- or when the perspective is flattened, which bends
+    every box -- are the blocks found again from scratch. The upload and its
+    annotation as they were before the first edit are kept for Reset.
     """
     p=metadata(request,i)
     obj=read_metadata(p)
@@ -273,39 +295,58 @@ async def edit_image(i:str,request:Request):
     options=dict(flatten=body.get('flatten') is True,rotate=body.get('rotate',0),
                  upscale=body.get('upscale',1),contrast=body.get('contrast') is True,
                  sharpen=body.get('sharpen') is True)
+    redo=body.get('reannotate') is True or options['flatten']
     if options['rotate'] not in (0,90,180,270) or options['upscale'] not in (1,2,3):
         raise HTTPException(422,'Unknown preprocessing option')
-    if not reset and crop is None and options==dict(flatten=False,rotate=0,upscale=1,contrast=False,sharpen=False):
+    if not reset and not redo and crop is None and options==dict(flatten=False,rotate=0,upscale=1,contrast=False,sharpen=False):
         raise HTTPException(422,'Choose an edit first')
-    if obj.get('state') in ('queued','processing'): raise HTTPException(409,'Annotation is running')
-    png,orig=p.with_suffix('.png'),p.with_suffix('.orig.png')
+    if obj.get('state') in ('queued','processing'): raise HTTPException(409,'This image is still waiting to be annotated')
+    png,orig,before=p.with_suffix('.png'),p.with_suffix('.orig.png'),p.with_suffix('.orig.json')
     if reset and not orig.exists(): raise HTTPException(409,'This image has not been edited')
+    # Edited before originals were kept with their boxes: find them again.
+    redo=redo or (reset and not before.exists())
     def run():
         with Image.open(orig if reset else png) as im:
             image=im.convert('RGB')
         if not reset:
             if crop: image=image.crop(tuple(crop))
             image=preprocess(image,**options)
-        mode=obj.get('mode','vision')
-        inferred=detect(image,use_vlm=mode=='vision')
+        if reset and before.exists() and not redo: return image,None,None,0
+        if not redo:
+            return image,None,carried(obj['blocks'],crop,options['rotate'],(obj['width'],obj['height']),image.size),0
+        inferred=detect(image,use_vlm=obj.get('mode','vision')=='vision')
         blocks,count=learn(image,inferred,p.parent,p)
-        return image,inferred,blocks,count,mode
-    image,inferred,blocks,count,mode=await run_in_threadpool(run)
+        return image,inferred,blocks,count
+    image,inferred,blocks,count=await run_in_threadpool(run)
     with lock:
         current=read_metadata(p)
-        if current.get('state') in ('queued','processing'): raise HTTPException(409,'Annotation is running')
-        if not orig.exists(): os.replace(png,orig)
+        if current.get('state') in ('queued','processing'): raise HTTPException(409,'This image is still waiting to be annotated')
+        if not orig.exists():
+            save(before,current)
+            os.replace(png,orig)
         image.save(png)
-        if reset: orig.unlink()
-        # The old boxes and the baseline they were corrected from belong to
-        # the old picture; the correction examples are kept, since they are
-        # stored relative to the picture they came from and still teach.
-        for k in ('feedback_baseline','inferred_blocks','reviewed'): current.pop(k,None)
-        edits=[] if reset else current.get('edits',[])+[dict(options,crop=crop)]
-        current.update(width=image.width,height=image.height,blocks=blocks,state='ready',
-                       engine=ENGINE if mode=='vision' else FAST_ENGINE,learnedCorrections=count,edits=edits)
+        if reset:
+            orig.unlink()
+            if blocks is None:
+                # Back exactly as it was; corrections saved since still teach.
+                kept=current.get('feedback')
+                current=read_metadata(before)
+                if kept: current['feedback']=kept
+            before.unlink(missing_ok=True)
+        if blocks is not None:
+            if inferred is not None:
+                # New boxes: the baseline they would be corrected from is new too.
+                for k in ('feedback_baseline','inferred_blocks','reviewed'): current.pop(k,None)
+                if count: current['inferred_blocks']=inferred
+                current.update(engine=ENGINE if current.get('mode','vision')=='vision' else FAST_ENGINE,learnedCorrections=count)
+            else:
+                size=(current['width'],current['height'])
+                for k in ('feedback_baseline','inferred_blocks'):
+                    if k in current: current[k]=carried(current[k],crop,options['rotate'],size,image.size)
+            current['blocks']=blocks
+        edits=[] if reset else current.get('edits',[])+[dict(options,crop=crop,reannotated=redo)]
+        current.update(width=image.width,height=image.height,state='ready',edits=edits)
         if not edits: current.pop('edits')
-        if count: current['inferred_blocks']=inferred
         save(p,current)
     return public_info(current)
 

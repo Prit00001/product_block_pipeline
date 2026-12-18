@@ -50,7 +50,7 @@ class ImageEdits(unittest.TestCase):
         Image.new('RGB', (200, 100), 'white').save(self.dir / (self.id + '.png'))
         (self.dir / (self.id + '.json')).write_text(json.dumps(dict(
             id=self.id, name='x.png', width=200, height=100, mode='layout', state='ready',
-            reviewed=True, blocks=[dict(label='Other text', text='old', box=[0, 0, 10, 10])])))
+            reviewed=True, blocks=[dict(label='Other text', text='old', box=[60, 30, 80, 40])])))
         patches = [mock.patch.object(app, 'DATA', Path(self.tmp.name)),
                    mock.patch.object(app, 'detect', lambda im, use_vlm: [dict(label='Other text', text='new', box=[0, 0, 5, 5])]),
                    mock.patch.object(app, 'learn', lambda im, b, d, e=None: (b, 0))]
@@ -73,19 +73,29 @@ class ImageEdits(unittest.TestCase):
     def post(self, body):
         return self.call(app.edit_image, body)
 
-    def test_crop_keeps_original_and_reset_restores_it(self):
+    def test_boxes_move_with_the_picture_and_reset_restores_both(self):
         code, r = self.post(dict(crop=[50, 20, 150, 80]))
         self.assertEqual(code, 200)
         self.assertEqual((r['width'], r['height']), (100, 60))
-        self.assertEqual(r['blocks'][0]['text'], 'new')
-        self.assertNotIn('reviewed', r)
+        self.assertEqual(r['blocks'], [dict(label='Other text', text='old', box=[10, 10, 30, 20])])
+        self.assertTrue(r['reviewed'])
         self.assertTrue((self.dir / (self.id + '.orig.png')).exists())
-        # A second edit starts from the cropped picture, not the upload.
-        self.assertEqual(self.post(dict(rotate=90))[1]['width'], 60)
+        # Turned clockwise on the cropped picture, then enlarged.
+        r = self.post(dict(rotate=90))[1]
+        self.assertEqual((r['width'], r['blocks'][0]['box']), (60, [40, 10, 50, 30]))
+        r = self.post(dict(upscale=2))[1]
+        self.assertEqual((r['width'], r['blocks'][0]['box']), (120, [80, 20, 100, 60]))
         r = self.post(dict(reset=True))[1]
         self.assertEqual((r['width'], r['height']), (200, 100))
+        self.assertEqual(r['blocks'][0]['box'], [60, 30, 80, 40])
         self.assertNotIn('edits', r)
         self.assertFalse((self.dir / (self.id + '.orig.png')).exists())
+        self.assertFalse((self.dir / (self.id + '.orig.json')).exists())
+
+    def test_finding_blocks_again_is_asked_for(self):
+        r = self.post(dict(contrast=True, reannotate=True))[1]
+        self.assertEqual(r['blocks'][0]['text'], 'new')
+        self.assertNotIn('reviewed', r)
 
     def test_bad_edits_are_refused(self):
         self.assertEqual(self.post(dict(crop=[0, 0, 500, 50]))[0], 422)
