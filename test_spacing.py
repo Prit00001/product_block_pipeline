@@ -1,0 +1,104 @@
+import asyncio, json, tempfile, unittest
+from pathlib import Path
+from unittest import mock
+from PIL import Image
+import app, semantic
+from feedback import apply_examples, text_key
+
+
+def boxes(xs):
+    return [[[a, 0], [b, 0], [b, 14], [a, 14]] for a, b in xs]
+
+
+class Spacing(unittest.TestCase):
+    def test_wide_gap_is_a_word_break(self):
+        # "and" then "older", letters 2px apart, the words 9px apart.
+        chars = list('andolder')
+        xs = [(0, 6), (8, 14), (16, 22), (31, 37), (39, 45), (47, 53), (55, 61), (63, 69)]
+        self.assertEqual(semantic.spaced('andolder', chars, boxes(xs), 14), 'and older')
+
+    def test_spaces_are_never_removed_only_collapsed(self):
+        text = 'Rub  on   the'
+        self.assertEqual(semantic.spaced(text, None, None, 14), 'Rub on the')
+
+    def test_punctuation_run_into_a_word(self):
+        self.assertEqual(semantic.spaced('oil,Beeswax', None, None, 14), 'oil, Beeswax')
+        self.assertEqual(semantic.spaced('layer.Cover', None, None, 14), 'layer. Cover')
+        # Not inside a number or an address.
+        self.assertEqual(semantic.spaced('1,000 info.us@herbion.com', None, None, 14),
+                         '1,000 info.us@herbion.com')
+
+    def test_saved_corrections_still_match_spaced_text(self):
+        # An example saved when the reader ran words together must still
+        # apply to the same block read with its spaces back.
+        block = dict(box=[0, 0, 100, 40], label='Directions', text='Adults and children 2 years and older')
+        example = dict(before=[dict(box=[0, 0, 1, 1], label='Directions',
+                                    key=text_key('Adultsand children2yearsandolder'))],
+                       after=[dict(box=[0, 0, .5, 1], label='Directions')])
+        out, applied = apply_examples([block], (100, 40), [example],
+                                       lambda: [dict(box=[0, 0, 40, 30], text='x')])
+        self.assertEqual(applied, 1)
+
+
+class ImageEdits(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.key = 'a' * 32
+        self.dir = Path(self.tmp.name) / self.key
+        self.dir.mkdir()
+        self.id = 'b' * 32
+        Image.new('RGB', (200, 100), 'white').save(self.dir / (self.id + '.png'))
+        (self.dir / (self.id + '.json')).write_text(json.dumps(dict(
+            id=self.id, name='x.png', width=200, height=100, mode='layout', state='ready',
+            reviewed=True, blocks=[dict(label='Other text', text='old', box=[0, 0, 10, 10])])))
+        patches = [mock.patch.object(app, 'DATA', Path(self.tmp.name)),
+                   mock.patch.object(app, 'detect', lambda im, use_vlm: [dict(label='Other text', text='new', box=[0, 0, 5, 5])]),
+                   mock.patch.object(app, 'learn', lambda im, b, d, e=None: (b, 0))]
+        for p in patches:
+            p.start(); self.addCleanup(p.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def call(self, endpoint, body):
+        # The endpoints read only the workspace header and the JSON body.
+        class Request:
+            headers = {'x-block-workspace': self.key}
+            cookies = {}
+            async def json(_):
+                return body
+        try:
+            return 200, asyncio.run(endpoint(self.id, Request()))
+        except app.HTTPException as e:
+            return e.status_code, None
+
+    def post(self, body):
+        return self.call(app.edit_image, body)
+
+    def test_crop_keeps_original_and_reset_restores_it(self):
+        code, r = self.post(dict(crop=[50, 20, 150, 80]))
+        self.assertEqual(code, 200)
+        self.assertEqual((r['width'], r['height']), (100, 60))
+        self.assertEqual(r['blocks'][0]['text'], 'new')
+        self.assertNotIn('reviewed', r)
+        self.assertTrue((self.dir / (self.id + '.orig.png')).exists())
+        # A second edit starts from the cropped picture, not the upload.
+        self.assertEqual(self.post(dict(rotate=90))[1]['width'], 60)
+        r = self.post(dict(reset=True))[1]
+        self.assertEqual((r['width'], r['height']), (200, 100))
+        self.assertNotIn('edits', r)
+        self.assertFalse((self.dir / (self.id + '.orig.png')).exists())
+
+    def test_bad_edits_are_refused(self):
+        self.assertEqual(self.post(dict(crop=[0, 0, 500, 50]))[0], 422)
+        self.assertEqual(self.post(dict(rotate=45))[0], 422)
+        self.assertEqual(self.post({})[0], 422)
+        self.assertEqual(self.post(dict(reset=True))[0], 409)
+
+    def test_read_box_reads_only_inside_it(self):
+        with mock.patch.object(app, 'read_region', lambda im, box: {'text': 'x', 'size': im.size, 'box': box}):
+            code, r = self.call(app.read_box, {'box': [10, 10, 60, 40]})
+        self.assertEqual(r['box'], [10, 10, 60, 40])
+        self.assertEqual(self.call(app.read_box, {'box': [10, 10, 5, 40]})[0], 422)
+
+
+if __name__ == '__main__':
+    unittest.main()
