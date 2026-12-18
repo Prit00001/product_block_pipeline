@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
-from semantic import detect, deskew, recognize, LABELS, ENGINE, REVISION
+from semantic import detect, preprocess, read_region, recognize, LABELS, ENGINE, REVISION
 from feedback import correction_examples, apply_examples
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -128,7 +128,7 @@ def item(i:str,request:Request):
 
 FAST_ENGINE="PaddleOCR PP-OCRv4 with section and layout checks "+REVISION
 
-def process(data,name,directory,background=False,mode="vision",batch=None,batch_name=None):
+def process(data,name,directory,background=False,mode="vision",batch=None,batch_name=None,options=None):
     try:
         with Image.open(io.BytesIO(data)) as src:
             if src.format not in ('JPEG','PNG','WEBP') or src.width*src.height>24000000: raise ValueError()
@@ -136,13 +136,15 @@ def process(data,name,directory,background=False,mode="vision",batch=None,batch_
             base=Image.new('RGB',im.size,'white')
             base.paste(im,mask=im.getchannel('A'))
             # Store the flattened label: every box refers to the saved image.
-            base=deskew(base)
+            base=preprocess(base,**(options or {}))
     except (ValueError,OSError,Image.DecompressionBombError): raise HTTPException(422,'Use a JPEG, PNG or WebP up to 24 megapixels')
     inferred=[] if background else detect(base,use_vlm=mode=="vision")
     blocks,count=learn(base,inferred,directory) if not background else ([],0)
     i=uuid.uuid4().hex
     directory.mkdir(exist_ok=True)
     info=dict(id=i,name=name[:250],width=base.width,height=base.height,blocks=blocks,engine=ENGINE if mode=="vision" else FAST_ENGINE,mode=mode,state="queued" if background else "ready")
+    if options:
+        info.update(preprocess=options)
     if batch:
         info.update(batch=batch,batchName=batch_name or "Folder")
     if count: info.update(inferred_blocks=inferred, learnedCorrections=count)
@@ -220,19 +222,93 @@ def regroup_folder(request:Request):
     return {'queued':True}
 
 @app.post('/upload')
-async def upload(request:Request,name:str,background:bool=True,mode:str='vision',batch:str|None=None,batch_name:str|None=None):
+async def upload(request:Request,name:str,background:bool=True,mode:str='vision',batch:str|None=None,batch_name:str|None=None,flatten:bool=True,rotate:int=0,upscale:int=1,contrast:bool=False,sharpen:bool=False):
     if batch is not None and (len(batch)!=32 or any(c not in '0123456789abcdef' for c in batch)):
         raise HTTPException(422,'Invalid folder upload ID')
     batch_name=Path((batch_name or '').replace(chr(92),'/')).name.strip()[:120] or 'Folder'
     if mode not in ('vision','layout'): raise HTTPException(422,'Unknown annotation mode')
+    if rotate not in (0,90,180,270) or upscale not in (1,2,3): raise HTTPException(422,'Unknown preprocessing option')
+    options=dict(flatten=flatten,rotate=rotate,upscale=upscale,contrast=contrast,sharpen=sharpen)
     data=bytearray()
     async for chunk in request.stream():
         data.extend(chunk)
         if len(data)>32*1024**2: raise HTTPException(413,'Maximum file size is 32 MB')
-    return await run_in_threadpool(process,data,name,folder(request),background,mode,batch,batch_name)
+    return await run_in_threadpool(process,data,name,folder(request),background,mode,batch,batch_name,options)
 @app.get('/image/{i}')
 def original(i:str,request:Request):
     return FileResponse(metadata(request,i).with_suffix('.png'))
+def valid_box(box,width,height):
+    if not isinstance(box,list) or len(box)!=4 or not all(type(v)==int for v in box): raise HTTPException(422,'A box is four whole numbers')
+    x,y,r,d=box
+    if not(0<=x<r<=width and 0<=y<d<=height): raise HTTPException(422,'The box must lie inside the image')
+    return box
+
+@app.post('/read/{i}')
+async def read_box(i:str,request:Request):
+    """Read the words inside a box drawn by hand."""
+    p=metadata(request,i)
+    obj=read_metadata(p)
+    body=await request.json()
+    box=valid_box(body.get('box') if isinstance(body,dict) else None,obj['width'],obj['height'])
+    def run():
+        with Image.open(p.with_suffix('.png')) as im:
+            return read_region(im,box)
+    return await run_in_threadpool(run)
+
+@app.post('/edit/{i}')
+async def edit_image(i:str,request:Request):
+    """Crop, turn or clean up a stored label, then annotate it again.
+
+    The boxes are found afresh on the edited picture rather than carried
+    over: an edit is made because the reader did badly on the old one.
+    The upload as first stored is kept, so Reset can always go back to it.
+    """
+    p=metadata(request,i)
+    obj=read_metadata(p)
+    body=await request.json()
+    if not isinstance(body,dict): raise HTTPException(422)
+    reset=body.get('reset') is True
+    crop=body.get('crop')
+    if crop is not None: valid_box(crop,obj['width'],obj['height'])
+    options=dict(flatten=body.get('flatten') is True,rotate=body.get('rotate',0),
+                 upscale=body.get('upscale',1),contrast=body.get('contrast') is True,
+                 sharpen=body.get('sharpen') is True)
+    if options['rotate'] not in (0,90,180,270) or options['upscale'] not in (1,2,3):
+        raise HTTPException(422,'Unknown preprocessing option')
+    if not reset and crop is None and options==dict(flatten=False,rotate=0,upscale=1,contrast=False,sharpen=False):
+        raise HTTPException(422,'Choose an edit first')
+    if obj.get('state') in ('queued','processing'): raise HTTPException(409,'Annotation is running')
+    png,orig=p.with_suffix('.png'),p.with_suffix('.orig.png')
+    if reset and not orig.exists(): raise HTTPException(409,'This image has not been edited')
+    def run():
+        with Image.open(orig if reset else png) as im:
+            image=im.convert('RGB')
+        if not reset:
+            if crop: image=image.crop(tuple(crop))
+            image=preprocess(image,**options)
+        mode=obj.get('mode','vision')
+        inferred=detect(image,use_vlm=mode=='vision')
+        blocks,count=learn(image,inferred,p.parent,p)
+        return image,inferred,blocks,count,mode
+    image,inferred,blocks,count,mode=await run_in_threadpool(run)
+    with lock:
+        current=read_metadata(p)
+        if current.get('state') in ('queued','processing'): raise HTTPException(409,'Annotation is running')
+        if not orig.exists(): os.replace(png,orig)
+        image.save(png)
+        if reset: orig.unlink()
+        # The old boxes and the baseline they were corrected from belong to
+        # the old picture; the correction examples are kept, since they are
+        # stored relative to the picture they came from and still teach.
+        for k in ('feedback_baseline','inferred_blocks','reviewed'): current.pop(k,None)
+        edits=[] if reset else current.get('edits',[])+[dict(options,crop=crop)]
+        current.update(width=image.width,height=image.height,blocks=blocks,state='ready',
+                       engine=ENGINE if mode=='vision' else FAST_ENGINE,learnedCorrections=count,edits=edits)
+        if not edits: current.pop('edits')
+        if count: current['inferred_blocks']=inferred
+        save(p,current)
+    return public_info(current)
+
 @app.put('/blocks/{i}')
 async def edit(i:str,request:Request):
     p=metadata(request,i)
@@ -375,7 +451,7 @@ def source():
     files = (
         'README.md', 'requirements.txt', 'app.py', 'index.html', 'detector.py',
         'feedback.py', 'ingredients.py', 'layout.py', 'sections.py', 'semantic.py',
-        'evaluate.py', 'test_deskew.py', 'test_headings.py','test_columns.py','test_product_name.py', 'test_feedback.py', 'test_sections.py', 'test_faint.py', '.gitignore',
+        'evaluate.py', 'test_deskew.py', 'test_headings.py','test_columns.py','test_product_name.py', 'test_feedback.py', 'test_sections.py', 'test_faint.py', 'test_preprocess.py','test_spacing.py', '.gitignore',
     )
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED) as archive:

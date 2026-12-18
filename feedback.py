@@ -78,7 +78,7 @@ def assign_text(lines, boxes):
         cover=[overlap(line['box'],box) for box in boxes]
         best=max(range(len(boxes)),key=cover.__getitem__)
         if cover[best] >= .66*area(line['box']):
-            texts[best].append(line['text'])
+            texts[best].append(line.get('spaced',line['text']))
     return ['\n'.join(group) for group in texts]
 
 
@@ -97,11 +97,15 @@ def apply_examples(blocks, size, examples, read_lines):
                 if i in used or i in ids or b['label']!=pattern['label']:
                     continue
                 box,key=features[i]
+                # Compare without spaces: the reader's spacing changed (r10
+                # puts back the word gaps it dropped), and examples saved
+                # before that must still match the same print.
+                key,known=key.replace(' ',''),pattern['key'].replace(' ','')
                 shared=overlap(box,pattern['box'])
                 iou=shared/(area(box)+area(pattern['box'])-shared) if shared else 0
-                if iou<.75 or abs(len(key)-len(pattern['key']))>.18*max(len(key),len(pattern['key'])):
+                if iou<.75 or abs(len(key)-len(known))>.18*max(len(key),len(known)):
                     continue
-                similarity=SequenceMatcher(None,key,pattern['key'],autojunk=False).ratio()
+                similarity=SequenceMatcher(None,key,known,autojunk=False).ratio()
                 if similarity>=.90:
                     choices.append((iou*similarity,i))
             choices.sort(reverse=True)

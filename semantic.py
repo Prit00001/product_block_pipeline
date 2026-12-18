@@ -12,7 +12,7 @@ from statistics import median
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter, ImageOps
 from rapidocr_onnxruntime import RapidOCR
 from rapid_layout import ModelType, RapidLayout
 from rapid_layout.utils.typings import RapidLayoutInput
@@ -27,7 +27,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r9'
+REVISION = 'r10'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -113,21 +113,102 @@ def deskew(image):
         logging.warning('Could not flatten the label; using it as photographed',exc_info=True)
         return image
 
+MAX_PIXELS=24_000_000
+
+def preprocess(image,flatten=True,rotate=0,upscale=1,contrast=False,sharpen=False):
+    """Prepare a label for reading, in the order the steps depend on each other.
+
+    Turning comes first so the flatten sees the label upright. Enlarging comes
+    after the flatten, which fits its lines on the photograph as it was shot;
+    contrast and sharpening come last, on the pixels the reader will see.
+    The defaults are what upload has always done: flatten and nothing else.
+    """
+    if rotate:
+        # Clockwise, the way a person turns a photograph; PIL turns the other way.
+        image=image.rotate(-rotate,expand=True)
+    if flatten:
+        image=deskew(image)
+    if upscale>1:
+        # Never past the size an upload is allowed to be.
+        k=min(float(upscale),(MAX_PIXELS/(image.width*image.height))**.5)
+        if k>1.05:
+            image=image.resize((int(image.width*k),int(image.height*k)),Image.LANCZOS)
+    if contrast:
+        # Clip the extreme 1% so a speck of glare cannot set the range.
+        image=ImageOps.autocontrast(image,cutoff=1)
+    if sharpen:
+        image=image.filter(ImageFilter.UnsharpMask(radius=2,percent=150,threshold=3))
+    return image
+
 def inside(box, outer):
     x,y,r,d=box
     return outer[0] <= (x+r)/2 <= outer[2] and outer[1] <= (y+d)/2 <= outer[3]
 
+# Letters wide enough that the reader's box around one runs into its
+# neighbour's gap; without this "CAUTION" reads "CAUTIO N".
+WIDE=set('mwMWOQCGDNHU@')
+
+def spaced(text,chars,boxes,height):
+    """The line as printed, with the gaps between its words kept.
+
+    The reader is trained mostly on Chinese, where words are not spaced, so
+    it often runs English words together ("Adultsand children2yearsandolder").
+    Where each character sits is still known, and a gap between two
+    characters much wider than the line's usual letter gap is a word break.
+    Runs of spaces collapse to one; a space is never removed.
+    """
+    out=text
+    if boxes and chars and len(chars)==len(boxes):
+        xs=[(min(p[0] for p in b),max(p[0] for p in b)) for b in boxes]
+        gaps=[xs[i+1][0]-xs[i][1] for i in range(len(chars)-1)
+              if chars[i]!=' ' and chars[i+1]!=' ']
+        # ponytail: horizontal gaps only; a steeply slanted line keeps the
+        # reader's spacing as it is.
+        wide=max(.3*height,2*float(np.median(gaps))) if gaps else float('inf')
+        out=chars[0]
+        for i in range(1,len(chars)):
+            a,b=chars[i-1],chars[i]
+            room=.2*height*((a in WIDE)+(b in WIDE))
+            if a!=' ' and b!=' ' and xs[i][0]-xs[i-1][1]-room>=wide:
+                out+=' '
+            out+=b
+    # A comma or colon run into the next word, and a sentence run into the
+    # next ("layer.Cover").
+    out=re.sub(r'([,;:])(?=[A-Za-z])',r'\1 ',out)
+    out=re.sub(r'(?<=[a-z]{2}\.)(?=[A-Z])',' ',out)
+    return re.sub(r'\s+',' ',out).strip()
+
 def recognize(rgb):
-    output,_=reader()(np.ascontiguousarray(rgb[:,:,::-1]),use_cls=False)
+    output,_=reader()(np.ascontiguousarray(rgb[:,:,::-1]),use_cls=False,
+                      return_word_box=True)
     lines=[]
-    for points,text,score in output or []:
+    for row in output or []:
+        points,text,score=row[:3]
         p=np.array(points)
         x,y=np.maximum(np.floor(p.min(axis=0)).astype(int),0)
         r,d=np.minimum(np.ceil(p.max(axis=0)).astype(int),[rgb.shape[1],rgb.shape[0]])
         if r>x and d>y:
+            # `text` stays exactly as read, because every grouping rule was
+            # tuned on it; `spaced` is what a person is shown.
             lines.append(dict(box=list(map(int,[x,y,r,d])),text=text,
-                              score=float(score)))
+                              score=float(score),
+                              spaced=spaced(text,row[4] if len(row)>4 else None,
+                                            row[3] if len(row)>3 else None,d-y)))
     return lines
+
+def read_region(image,box):
+    """The text inside one box a person drew, in reading order."""
+    crop=image.convert('RGB').crop(tuple(box))
+    # ponytail: one fixed enlargement for small boxes; the reader misses
+    # print only a few pixels high, and a white margin lets it find the
+    # edge letters (see reread).
+    k=min(3.,max(1.,1200/max(crop.size)))
+    if k>1:
+        crop=crop.resize((int(crop.width*k),int(crop.height*k)),Image.LANCZOS)
+    crop=ImageOps.expand(crop,border=12,fill='white')
+    lines=sorted(recognize(np.asarray(crop)),key=lambda l:(l['box'][1],l['box'][0]))
+    return {'text':'\n'.join(l['spaced'] for l in lines),
+            'textScore':round(sum(l['score'] for l in lines)/len(lines),3) if lines else None}
 
 @lru_cache(maxsize=1)
 def layout_model():
@@ -533,7 +614,7 @@ def detect(image,use_vlm=True):
         # section kept the heading's few words as its text, so the section read
         # as empty however much print it held.
         if covered:
-            block['text']='\n'.join(l['text'] for l in covered)
+            block['text']='\n'.join(l.get('spaced',l['text']) for l in covered)
         read=[l['score'] for l in covered]
         # A block the rules built has no region behind it, so it carries only
         # how well its text was read; one the layout model found carries both.
@@ -559,7 +640,7 @@ def group(image,rgb,lines,use_vlm=True):
         # paragraph those words were printed in. A region it read nothing
         # at all in is a block too, with its text left empty.
         faint = [dict(box=list(box),label='Other text',confidence=None,
-                      text='\n'.join(l['text'] for l in rescued
+                      text='\n'.join(l.get('spaced',l['text']) for l in rescued
                                      if inside(l['box'],box)))
                  for box,name,_ in empty]
     printed = list(lines)
