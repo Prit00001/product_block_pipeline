@@ -126,3 +126,15 @@ class ImageEdits(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipUnless(semantic.EN_READER.exists() and Path('/System/Library/Fonts/Supplemental/Arial.ttf').exists(), 'English reader not converted, or no Arial font')
+class EnglishReader(unittest.TestCase):
+    def test_reads_word_spaces_on_a_line_that_fills_the_input(self):
+        import cv2, numpy as np
+        from PIL import ImageDraw, ImageFont
+        line = Image.new('RGB', (900, 48), 'white')
+        ImageDraw.Draw(line).text((6, 6), 'Keep out of reach and sight of children. Store in a cool dry place',
+                                  font=ImageFont.truetype('/System/Library/Fonts/Supplemental/Arial.ttf', 30), fill='black')
+        (text, score), = semantic.reader().text_rec([cv2.cvtColor(np.asarray(line), cv2.COLOR_RGB2BGR)])[0]
+        self.assertIn('out of reach and sight of children', text)

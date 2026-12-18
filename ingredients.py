@@ -16,7 +16,7 @@ def ingredient_label(text):
 STOP = re.compile(
     r'^\W*(?:for\s*allergens?|allergen(?:s|\s*(?:advice|information|warning))?\b'
     r'|allergy\s*advice|peas\s*are\s*legumes\b|may\s*contain|contains\s*:|suggested\s*use|recommended\s*(?:use|intake|dose)'
-    r'|directions|method\s*of\s*(?:intake|use)|precaution|packing\s*material|customer\s*cent|warning|caution|storage|store\s*in|keep\s*out|nutrition(?:al)?\s*(?:facts|information|$)'
+    r'|directions|method\s*of\s*(?:intake|use)|precaution|important\s*information|packing\s*material|customer\s*cent|warning|caution|storage|store\s*in|keep\s*out|nutrition(?:al)?\s*(?:facts|information|$)'
     r'|supplement\s*facts|product\s*information|typical\s*(?:values|per)|amount\s*per|serving\s*size'
     r'|total\s*weight|this\s*product\s*does\s*not\s*contain|free\s*from|nrv\s*[=≠:]|[*†‡]?\s*nutrient\s*reference\s*value|this\s*pack\s*contains|best\s*before|expiry|manufactured|distributed|net\s*(?:weight|wt))', re.I
 )

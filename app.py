@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
-from semantic import detect, preprocess, read_region, recognize, LABELS, ENGINE, REVISION
+from semantic import detect, preprocess, read_region, recognize, LABELS, ENGINE, REVISION, EN_READER
 from feedback import correction_examples, apply_examples
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -126,7 +126,7 @@ def listing(request:Request, summary:bool=False):
 def item(i:str,request:Request):
     return public_info(read_metadata(metadata(request,i)))
 
-FAST_ENGINE="PaddleOCR PP-OCRv4 with section and layout checks "+REVISION
+FAST_ENGINE="PaddleOCR PP-OCRv4"+(" + English PP-OCRv5 reader" if EN_READER.exists() else "")+" with section and layout checks "+REVISION
 
 def process(data,name,directory,background=False,mode="vision",batch=None,batch_name=None,options=None):
     try:

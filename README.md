@@ -1,6 +1,6 @@
 # Block Studio
 
-Upload images or a folder. The server flattens each label it receives: text lines printed parallel on a flat face converge once the face is photographed at an angle, so their own slopes locate the vanishing point, and sending it back to infinity makes the lines level again. A square-on photograph is left untouched. The flattened image is what the server stores, shows and measures, so a block's box can sit tight against sloping print. Set BLOCK_DESKEW=0 to keep the original pixels instead. A single background worker runs PaddleOCR PP-OCRv4 text detection and recognition through RapidOCR/ONNX, locates composition panels with the RapidLayout PP-DocLayoutV3 document model and with measured rows, and groups printed ingredient and medicine sections before sending remaining regions to Qwen2.5-VL-3B-Instruct. A composition panel is kept as one block and also split into its serving, measured-row and footnote sections, which are nested inside it. The ingredient checks keep headings with wrapped lists across blank spacing, and preserve distinct allergen, active ingredient, excipient, authorisation holder and licence sections. If Qwen times out or returns invalid output, OCR layout grouping supplies the remaining boxes. Qwen assigns adjacent lines to information blocks. The app grounds text groups in the original OCR coordinates and allows visual boxes for icons. Low-resolution print, curved packaging and multilingual text may require manual corrections.
+Upload images or a folder. The server flattens each label it receives: text lines printed parallel on a flat face converge once the face is photographed at an angle, so their own slopes locate the vanishing point, and sending it back to infinity makes the lines level again. A square-on photograph is left untouched. The flattened image is what the server stores, shows and measures, so a block's box can sit tight against sloping print. Set BLOCK_DESKEW=0 to keep the original pixels instead. A single background worker runs PaddleOCR PP-OCRv4 text detection and the English PP-OCRv5 reader (PP-OCRv4 when it is not installed) through RapidOCR/ONNX, locates composition panels with the RapidLayout PP-DocLayoutV3 document model and with measured rows, and groups printed ingredient and medicine sections before sending remaining regions to Qwen2.5-VL-3B-Instruct. A composition panel is kept as one block and also split into its serving, measured-row and footnote sections, which are nested inside it. The ingredient checks keep headings with wrapped lists across blank spacing, and preserve distinct allergen, active ingredient, excipient, authorisation holder and licence sections. If Qwen times out or returns invalid output, OCR layout grouping supplies the remaining boxes. Qwen assigns adjacent lines to information blocks. The app grounds text groups in the original OCR coordinates and allows visual boxes for icons. Low-resolution print, curved packaging and multilingual text may require manual corrections.
 
 ## Local setup
 Use Python 3.12. From the project directory, run:
@@ -13,6 +13,18 @@ python -m uvicorn app:app --host 127.0.0.1 --port 3000
 ```
 
 On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`. Open http://localhost:3000 and choose **OCR + layout rules (faster)** to use PaddleOCR directly. RapidLayout downloads its ONNX weights on the first image and caches them.
+
+### English text reader (recommended)
+
+The default text reader is trained mostly on Chinese. It glues English words together (`Keepoutofreach`), misreads letters and outputs Chinese punctuation. The English PP-OCRv5 reader fixes most of this. Converted once, it is used automatically when `models/onnx/en_PP-OCRv5_mobile_rec.onnx` exists:
+
+```bash
+python3.12 -m venv training/.venv
+training/.venv/bin/python -m pip install paddlepaddle==3.3.1 paddle2onnx huggingface_hub
+training/.venv/bin/hf download PaddlePaddle/en_PP-OCRv5_mobile_rec --local-dir models/en_PP-OCRv5_mobile_rec
+training/.venv/bin/paddle2onnx --model_dir models/en_PP-OCRv5_mobile_rec --model_filename inference.json --params_filename inference.pdiparams --save_file models/onnx/en_PP-OCRv5_mobile_rec.onnx --opset_version 14
+training/.venv/bin/python -c "import yaml; c=yaml.safe_load(open('models/en_PP-OCRv5_mobile_rec/inference.yml'))['PostProcess']['character_dict']; open('models/onnx/en_PP-OCRv5_mobile_rec_keys.txt','w').write('\n'.join(map(str,c))+'\n')"
+```
 
 ### Optional vision model
 

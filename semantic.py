@@ -27,14 +27,29 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r11'
-ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
+from pathlib import Path
+EN_READER=Path(__file__).parent/'models'/'onnx'/'en_PP-OCRv5_mobile_rec.onnx'
+REVISION = 'r12'
+ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 detection, '+('English PP-OCRv5' if EN_READER.exists() else 'PP-OCRv4')+' reading (ONNX), with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
 @lru_cache(maxsize=1)
 def reader():
     cv2.setNumThreads(1)
-    return RapidOCR(intra_op_num_threads=int(os.environ.get('BLOCK_OCR_THREADS','2')), inter_op_num_threads=1)
+    threads=dict(intra_op_num_threads=int(os.environ.get('BLOCK_OCR_THREADS','2')), inter_op_num_threads=1)
+    if not EN_READER.exists():
+        return RapidOCR(**threads)
+    # The English PP-OCRv5 reader keeps word spaces and Latin letters that the
+    # Chinese v4 reader glues or drops. Converted to ONNX it loses most of a
+    # line that fills its whole input, so every line gets blank space on its
+    # right as wide again; the decoder is given the same width so character
+    # boxes still land on the line.
+    ocr=RapidOCR(rec_model_path=str(EN_READER), rec_keys_path=str(EN_READER.with_name(EN_READER.stem+'_keys.txt')), **threads)
+    rec=ocr.text_rec
+    resize,decode=rec.resize_norm_img,rec.postprocess_op
+    rec.resize_norm_img=lambda img,ratio: resize(img,2*ratio)
+    rec.postprocess_op=lambda preds,boxes=False,**kw: decode(preds,boxes,**{**kw,'max_wh_ratio':2*kw['max_wh_ratio']})
+    return ocr
 
 def baselines(rgb):
     """Detected text segments as (midpoint, unit direction) pairs."""
@@ -186,8 +201,10 @@ def spaced(text,chars,boxes,height):
     return re.sub(r'\s+',' ',out).strip()
 
 def recognize(rgb):
+    # The English reader prints its own spaces; guessing more from letter gaps
+    # splits bold headings ("Nutrition al"), so gaps are only read for v4.
     output,_=reader()(np.ascontiguousarray(rgb[:,:,::-1]),use_cls=False,
-                      return_word_box=True)
+                      return_word_box=not EN_READER.exists())
     lines=[]
     for row in output or []:
         points,text,score=row[:3]
