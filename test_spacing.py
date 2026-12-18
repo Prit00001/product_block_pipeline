@@ -12,10 +12,24 @@ def boxes(xs):
 
 class Spacing(unittest.TestCase):
     def test_wide_gap_is_a_word_break(self):
-        # "and" then "older", letters 2px apart, the words 9px apart.
-        chars = list('andolder')
-        xs = [(0, 6), (8, 14), (16, 22), (31, 37), (39, 45), (47, 53), (55, 61), (63, 69)]
-        self.assertEqual(semantic.spaced('andolder', chars, boxes(xs), 14), 'and older')
+        # "years", "and", "older": letters 2px apart, the words 9px apart.
+        xs, x = [], 0
+        for word in ('years', 'and', 'older'):
+            for _ in word:
+                xs.append((x, x + 6)); x += 8
+            x += 7
+        self.assertEqual(semantic.spaced('yearsandolder', list('yearsandolder'), boxes(xs), 14),
+                         'years and older')
+
+    def test_a_line_already_spaced_is_trusted(self):
+        # A loose gap inside a word of a line the reader spaced normally.
+        chars = list('In structions')
+        xs = [(0, 2), (4, 10), (12, 12), (14, 20), (22, 26), (28, 32), (34, 40), (42, 48),
+              (50, 54), (56, 58), (60, 66), (75, 81), (83, 89)]
+        self.assertEqual(semantic.spaced('Instructions for use:', None, None, 24), 'Instructions for use:')
+        self.assertEqual(semantic.spaced('Instructions for', list('Instructions for'),
+                                         boxes([(i * 8, i * 8 + 4) for i in range(16)]), 14),
+                         'Instructions for')
 
     def test_spaces_are_never_removed_only_collapsed(self):
         text = 'Rub  on   the'

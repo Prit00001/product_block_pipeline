@@ -6,7 +6,7 @@ from detector import bounds
 from ingredients import HOLDER, LICENCE, ingredient_label, ingredient_spans
 
 HEADINGS={
- 'Directions': r'suggested (?:use|intake)|recommended (?:intake|dose|use)|directions|how to use|dosage|method of (?:intake|use)|take (?:one|two|1|2|a) (?:tablet|capsule|softgel)|adults? and children over',
+ 'Directions': r'suggested (?:use|intake)|recommended (?:intake|dose|use)|directions|how to use|instructions (?:for|of) use|instructions:|dosage|method of (?:intake|use)|take (?:one|two|1|2|a) (?:tablet|capsule|softgel)|adults? and children over',
  'Ingredients':r'(?:active |other |full )?ingredients?|each (?:tablet|capsule|softgel|serving|sachet) (?:contains|provides)',
  'Allergens':r'allergen(?:s| information| advice| warning)?|contains(?=\s*:)',
  'Storage':r'storage|store in|keep refrigerated|precautions? for storage|(?:medicines|this) should not be disposed|dispose of',

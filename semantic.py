@@ -27,7 +27,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # Bump this whenever grouping changes. Stored annotations carry the engine
 # that made them, and Regroup only reprocesses the ones that do not match, so
 # a change that leaves this alone is a change no existing batch ever gets.
-REVISION = 'r10'
+REVISION = 'r11'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 (ONNX) with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -158,6 +158,13 @@ def spaced(text,chars,boxes,height):
     Runs of spaces collapse to one; a space is never removed.
     """
     out=text
+    # The character positions are estimates, loose around narrow letters, so
+    # they are only trusted where the reader plainly dropped the spaces. A
+    # line it already spaced like English (about one space a word), or a
+    # single short word, is left as read: "Instructions" came apart as
+    # "In structio ns" from the gaps around its I, t and i.
+    if text.count(' ')*12>=len(text) or len(text)<=12:
+        boxes=None
     if boxes and chars and len(chars)==len(boxes):
         xs=[(min(p[0] for p in b),max(p[0] for p in b)) for b in boxes]
         gaps=[xs[i+1][0]-xs[i][1] for i in range(len(chars)-1)
@@ -491,6 +498,20 @@ def fold_headings(regions,lines,width=None,height=None):
         merged.append((grown,regions[body[-1]][1],worst))
     return merged
 
+def orphan_headings(regions,lines):
+    """Heading lines the layout model drew no region around.
+
+    A heading printed hard against the edge of the photograph ("Instructions
+    for use:" on its top row) is read by the OCR but left out of every
+    region, so it could never be joined to the text it introduces and came
+    out as a box of its own. Each becomes a title region of its own for
+    fold_headings to join to what sits under it.
+    """
+    return [(l['box'],'paragraph_title',l['score']) for l in lines
+            if HEADING_LINE.match(l['text'].strip()) and not VALUE_LINE.match(l['text'])
+            and not any(name in TEXT_REGIONS and covered(l['box'],box)>.55
+                        for box,name,_ in regions)]
+
 def region_blocks(regions,lines):
     """Group OCR lines by the printed regions instead of by guessed geometry.
 
@@ -656,7 +677,10 @@ def group(image,rgb,lines,use_vlm=True):
     lines = [line for i, line in enumerate(lines) if i not in covered
              and not any(inside(line['box'],f['box']) for f in faint)]
 
-    regions = fold_headings(found, lines)
+    # A stray heading is kept only where it joined the text under it; one
+    # that joined nothing is left to the rules that handled it before.
+    orphans = orphan_headings(found, lines)
+    regions = [r for r in fold_headings(found + orphans, lines) if r not in orphans]
     framed = [t for t in framed_tables(regions, lines)
               if not any(inside(b['box'], t['box']) for b in fixed)]
     spans = borderless_tables(lines)
