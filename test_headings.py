@@ -1,7 +1,7 @@
 """A heading belongs with the text it introduces."""
 import unittest
 
-from semantic import fold_headings
+from semantic import fold_headings, orphan_headings
 
 
 def line(text, top, bottom, left=100, right=700):
@@ -136,6 +136,28 @@ class FoldTests(unittest.TestCase):
         regions = self.regions_for([([290, 5, 510, 42], 'paragraph_title'),
                                     ([90, 395, 710, 445], 'text')])
         self.assertEqual(len(fold_headings(regions, lines)), 2)
+
+    def test_a_heading_outside_every_region_still_joins_its_text(self):
+        # Printed on the photograph's top edge, "Instructions for use:" got
+        # no region of its own; the paragraph under it did.
+        lines = [line('Instructions for use:', 1, 25, 715, 980),
+                 line('Test on small patch of skin prior to use to determine', 30, 60, 713, 1497),
+                 line('sensitivity or irritability. Apply as needed.', 62, 92, 713, 1497),
+                 line('moisturize and soothe skin after shaving.', 94, 122, 713, 1300),
+                 line('www.example.com', 690, 716, 713, 900)]
+        found = self.regions_for([([706, 28, 1500, 123], 'text'), ([700, 688, 910, 717], 'footer')])
+        orphans = orphan_headings(found, lines)
+        self.assertEqual([o[0] for o in orphans], [[715, 1, 980, 25]])
+        folded = [r for r in fold_headings(found + orphans, lines) if r not in orphans]
+        self.assertEqual([r[0] for r in folded], [[706, 1, 1500, 123], [700, 688, 910, 717]])
+
+    def test_a_stray_heading_with_nothing_under_it_is_dropped(self):
+        lines = [line('Manufactured for:', 1, 25), line('Body text here.', 200, 230)]
+        found = self.regions_for([([90, 195, 710, 235], 'text')])
+        orphans = orphan_headings(found, lines)
+        self.assertEqual(len(orphans), 1)
+        folded = [r for r in fold_headings(found + orphans, lines) if r not in orphans]
+        self.assertEqual(folded, found)
 
 
 if __name__ == '__main__':
