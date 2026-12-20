@@ -128,6 +128,19 @@ class ImageEdits(unittest.TestCase):
             self.assertEqual(self.call(app.read_box, {'poly': [[10, 10], [60, 10]]})[0], 422)
         self.assertEqual(self.call(app.read_box, {'box': [10, 10, 5, 40]})[0], 422)
 
+    def test_edit_backups_are_not_listed_and_removal_clears_everything(self):
+        self.post(dict(crop=[50, 20, 150, 80]))
+        class Request:
+            headers = {'x-block-workspace': self.key}
+            cookies = {}
+        # The Reset backup X.orig.json shares the id and must not appear as a second image.
+        self.assertEqual([r['id'] for r in app.listing(Request(), summary=True)['items']], [self.id])
+        self.assertEqual(app.remove_images(Request(), batch='c' * 32), {'removed': 0})
+        self.assertEqual(app.remove_images(Request()), {'removed': 1})
+        self.assertEqual(list(self.dir.iterdir()), [])
+        with self.assertRaises(app.HTTPException):
+            app.remove_images(Request(), batch='nope')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -35,6 +35,9 @@ def metadata(request,i):
     p=folder(request)/(i+'.json')
     if not p.is_file(): raise HTTPException(404)
     return p
+def records(directory,pattern='*.json'):
+    # An edited picture keeps X.orig.json beside X.json for Reset; it is a backup, not an image.
+    return [p for p in directory.glob(pattern) if '.' not in p.stem]
 def save(p,obj):
     with tempfile.NamedTemporaryFile(mode='w',dir=p.parent,delete=False) as f:
         json.dump(obj,f)
@@ -59,7 +62,7 @@ def read_metadata(path):
     return cached_metadata(path,stat.st_mtime_ns,stat.st_size)
 
 def feedback_examples(directory, exclude=None):
-    sources=sorted(directory.glob('*.json'),key=lambda p:p.stat().st_mtime_ns,reverse=True)
+    sources=sorted(records(directory),key=lambda p:p.stat().st_mtime_ns,reverse=True)
     return [example for source in sources if source!=exclude
             for example in read_metadata(source).get('feedback',[])]
 
@@ -71,7 +74,7 @@ def apply_workspace_feedback(directory):
     changed=0
     try:
         examples=feedback_examples(directory)
-        for path in directory.glob('*.json'):
+        for path in records(directory):
             obj=read_metadata(path)
             if obj.get('reviewed') or obj.get('state','ready')!='ready':
                 continue
@@ -111,7 +114,7 @@ def public_info(obj, summary=False):
 def listing(request:Request, summary:bool=False):
     directory=folder(request)
     marker=ROOT/'folder-results'/'.workspace'
-    paths=sorted(directory.glob('*.json'))
+    paths=sorted(records(directory))
     rows=[read_metadata(p) for p in paths]
     return {
         'folderExport': (ROOT/'folder-results'/'annotated-folder.zip').is_file() and marker.is_file() and marker.read_text().strip()==directory.name,
@@ -208,7 +211,7 @@ def schedule(p):
 def resume_jobs():
     if os.environ.get('BLOCK_BATCH_IMPORT')=='1':
         return
-    for p in DATA.glob('*/*.json'):
+    for p in records(DATA,'*/*.json'):
         obj=json.loads(p.read_text())
         if obj.get('state') in ('queued','processing'):
             worker.submit(regroup,p)
@@ -218,9 +221,23 @@ def pause_jobs():
     worker.shutdown(wait=False,cancel_futures=True)
     export_worker.shutdown(wait=False,cancel_futures=True)
 
+@app.delete('/images')
+def remove_images(request:Request,batch:str|None=None):
+    # One folder when batch is given, otherwise every image in the workspace.
+    if batch is not None and (len(batch)!=32 or any(c not in '0123456789abcdef' for c in batch)):
+        raise HTTPException(422,'Invalid folder ID')
+    directory=folder(request)
+    removed=0
+    with lock:
+        for p in records(directory):
+            if batch is not None and read_metadata(p).get('batch')!=batch: continue
+            # the record, its picture, and any edit or prior backups
+            for q in directory.glob(p.stem+'.*'): q.unlink(missing_ok=True)
+            removed+=1
+    return {'removed':removed}
 @app.post('/regroup')
 def regroup_folder(request:Request):
-    for p in folder(request).glob('*.json'):
+    for p in records(folder(request)):
         obj=json.loads(p.read_text())
         if not obj.get('reviewed') and (obj.get('engine') not in (ENGINE,FAST_ENGINE) or obj.get('state')=='failed'):
             schedule(p)
@@ -433,7 +450,7 @@ def write_annotations(rows, destination):
         file.write('\n}\n')
 
 def export_rows(directory, partial=False,batch=None):
-    rows=[(p,read_metadata(p)) for p in directory.glob('*.json')]
+    rows=[(p,read_metadata(p)) for p in records(directory)]
     if batch is not None:
         rows=[row for row in rows if row[1].get('batch')==batch]
     ready=[row for row in rows if row[1].get('state','ready')=='ready']
