@@ -5,7 +5,7 @@
 <header><i aria-hidden="true">▦</i><strong>Block Studio</strong><a href="/source" download>Download pipeline</a></header>
 <main><h1>Product annotations</h1><p>PaddleOCR reads the label. Qwen groups the text and symbols into blocks on the original photograph.</p>
 <section id="drop"><div><b>Upload product images</b><small>Drop images here or select a dataset folder. JPEG, PNG and WebP.</small></div><div class="row"><select id="processingMode" aria-label="Annotation mode"><option value="vision">OCR + vision model</option><option value="layout">OCR + layout rules (faster)</option></select><button id="choose" disabled>Select images</button><button disabled id="folderBtn" class="secondary">Select folder</button></div><details id="prep"><summary>Preprocessing</summary><div class="row"><label><input type="checkbox" id="pFlatten" checked> Flatten perspective</label><label>Rotate <select id="pRotate"><option value="0">none</option><option value="90">90° right</option><option value="180">180°</option><option value="270">90° left</option></select></label><label>Enlarge <select id="pUpscale"><option value="1">×1</option><option value="2">×2</option><option value="3">×3</option></select></label><label><input type="checkbox" id="pContrast"> Boost contrast</label><label><input type="checkbox" id="pSharpen"> Sharpen</label><label><input type="checkbox" id="pAuto" checked> Turn sideways photos upright</label></div><small>Applied once, when an image is uploaded, and the processed image is the one saved and annotated. Flatten is automatic and on by default; enlarge helps small print, contrast helps faded labels.</small></details><input type="file" id="files" multiple accept="image/jpeg,image/png,image/webp"><input type="file" id="folder" webkitdirectory multiple></section>
-<p role="status" id="status"></p><div id="batchControls" class="row" hidden><label for="batches">Review batch</label><select id="batches"><option value="">All workspace images</option></select></div><p id="jobs" role="status"></p><p id="learning" role="status"></p><button id="applyFeedback" class="secondary" hidden>Apply saved corrections to unreviewed images</button> <button id="folderExport" hidden>Download 76-image folder JSON</button> <span id="examples" class="row" hidden></span> <button id="regroup" hidden>Regroup existing images</button><div id="errors" role="alert"></div>
+<p role="status" id="status"></p><div id="batchControls" class="row" hidden><label for="batches">Review batch</label><select id="batches"><option value="">All workspace images</option></select><button id="removeFolder" class="secondary">Remove all images</button></div><p id="jobs" role="status"></p><p id="learning" role="status"></p><button id="applyFeedback" class="secondary" hidden>Apply saved corrections to unreviewed images</button> <button id="folderExport" hidden>Download 76-image folder JSON</button> <span id="examples" class="row" hidden></span> <button id="regroup" hidden>Regroup existing images</button><div id="errors" role="alert"></div>
 <section id="review" hidden><div class="row bar"><select id="images" aria-label="Current image"></select><a id="download" class="action" href="/export">Download annotations JSON</a></div>
 <div class="grid" id="editor"><div class="panel"><div class="row bar"><h2>Image review</h2><button id="overlay" class="secondary">Hide boxes</button></div><div class="canvaswrap"><canvas id="canvas" aria-label="Original image with numbered block outlines"></canvas></div><details id="tools"><summary>Edit this image</summary><div class="row"><button class="secondary" id="cropBtn">Crop</button><label>Rotate <select id="eRotate"><option value="0">none</option><option value="90">90° right</option><option value="180">180°</option><option value="270">90° left</option></select></label><label>Enlarge <select id="eUpscale"><option value="1">×1</option><option value="2">×2</option><option value="3">×3</option></select></label><label><input type="checkbox" id="eContrast"> Boost contrast</label><label><input type="checkbox" id="eSharpen"> Sharpen</label><label><input type="checkbox" id="eFlatten"> Flatten perspective</label></div><div class="row"><button id="applyEdit">Apply</button><button class="secondary" id="redoEdit">Apply and find blocks again</button><button class="secondary" id="resetEdit" hidden>Back to the original image</button></div><small id="editHint">Crop: press Crop, then drag over the part to keep. Apply keeps your blocks and moves them with the picture; flattening the perspective always finds the blocks again. The original is kept.</small></details></div>
 <div class="panel"><h2 id="count">Blocks</h2><div class="row"><button class="secondary" id="add">Draw block</button><button class="secondary" id="addShape">Draw shape</button><button id="save" disabled>Save edits</button></div><p id="hint">Select a block to review its label. Drag a corner to reshape it; double-click an edge to add a corner, or a corner to remove it.</p><div id="list"></div></div></div></section></main>
@@ -105,7 +105,7 @@ function addBatch(id,name){
  $('batches').add(new Option(name,id));$('batchControls').hidden=false;
 }
 function append(item){
- addBatch(item.batch,item.batchName);
+ addBatch(item.batch,item.batchName);$('batchControls').hidden=false;
  if(itemIndex.has(item.id))return;
  const option=new Option(item.name,item.id);option.hidden=!inBatch(item);
  itemIndex.set(item.id,items.length);imageOptions.set(item.id,option);items.push(item);$('images').add(option)
@@ -117,7 +117,7 @@ async function save(){
 }
 async function chooseBatch(id){
  await save();
- activeBatch=id;$('batches').value=id;
+ activeBatch=id;$('batches').value=id;$('removeFolder').textContent=id?'Remove this folder':'Remove all images';
  try{localStorage.setItem('block-studio-current-batch-'+workspaceKey,id)}catch{}
  ++displayVersion;loadingImage=false;$('editor').inert=false;
  current=null;picture=null;$('review').hidden=true;
@@ -128,6 +128,11 @@ async function chooseBatch(id){
 $('batches').onchange=()=>chooseBatch($('batches').value).then(refreshJobs).catch(e=>{
  $('batches').value=activeBatch;notify(e.message)
 });
+$('removeFolder').onclick=async()=>{
+ const n=items.filter(inBatch).length;
+ if(!n||!confirm((activeBatch?'Remove this folder and its ':'Remove all ')+n+' images, with their boxes and saved corrections? This cannot be undone.'))return;
+ try{changed(false);await request('/images'+(activeBatch?'?batch='+activeBatch:''),{method:'DELETE'});location.reload()}catch(e){notify(e.message)}
+};
 $('save').onclick=()=>save().catch(e=>notify(e.message));
 $('images').onchange=async()=>{const id=$('images').value;try{await save();await display(items.find(i=>i.id===id))}catch(e){$('images').value=current.id;notify(e.message)}};
 $('overlay').onclick=()=>{drawing(null);show=!show;$('overlay').textContent=show?'Hide boxes':'Show boxes';paint()};
