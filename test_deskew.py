@@ -1,6 +1,7 @@
 """The perspective fit, without running OCR."""
 import math
 import unittest
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -44,14 +45,14 @@ class DeskewChoiceTests(unittest.TestCase):
         from PIL import Image
         photo = Image.new('RGB', (40, 30), 'white')
         warped = np.zeros((30, 40, 3), np.uint8)
-        saved = semantic.rectify, semantic.readable
-        reads = {id(None): 0}
+        saved = semantic.rectify, semantic.readable, semantic.UNBEND
         semantic.rectify = lambda rgb: warped
         semantic.readable = lambda rgb: flat_reads if rgb is warped else original_reads
+        semantic.UNBEND = Path('/nonexistent')
         try:
             return semantic.deskew(photo) is photo
         finally:
-            semantic.rectify, semantic.readable = saved
+            semantic.rectify, semantic.readable, semantic.UNBEND = saved
 
     def test_worse_flatten_is_refused(self):
         self.assertTrue(self.run_with(original_reads=100, flat_reads=20))
@@ -59,6 +60,42 @@ class DeskewChoiceTests(unittest.TestCase):
     def test_equal_or_better_flatten_is_kept(self):
         self.assertFalse(self.run_with(original_reads=100, flat_reads=100))
         self.assertFalse(self.run_with(original_reads=100, flat_reads=300))
+
+
+class UnbendChoiceTests(unittest.TestCase):
+    """A curved label is unbent only where the reader clearly does better."""
+
+    def run_with(self, original_reads, bent_reads):
+        from PIL import Image
+        photo = Image.new('RGB', (40, 30), 'white')
+        bent = np.zeros((30, 40, 3), np.uint8)
+        saved = semantic.rectify, semantic.readable, semantic.unbend, semantic.UNBEND
+        semantic.rectify = lambda rgb: rgb
+        semantic.unbend = lambda rgb: bent
+        semantic.readable = lambda rgb: bent_reads if rgb is bent else original_reads
+        semantic.UNBEND = Path(__file__)  # any file that exists
+        try:
+            return semantic.deskew(photo) is photo
+        finally:
+            semantic.rectify, semantic.readable, semantic.unbend, semantic.UNBEND = saved
+
+    def test_clearly_better_is_kept(self):
+        self.assertFalse(self.run_with(original_reads=100, bent_reads=130))
+
+    def test_worse_or_barely_better_is_refused(self):
+        self.assertTrue(self.run_with(original_reads=100, bent_reads=40))
+        self.assertTrue(self.run_with(original_reads=100, bent_reads=103))
+
+    def test_a_failing_unbend_keeps_the_photograph(self):
+        from PIL import Image
+        photo = Image.new('RGB', (40, 30), 'white')
+        saved = semantic.rectify, semantic.unbend, semantic.UNBEND
+        def boom(rgb): raise RuntimeError('no model')
+        semantic.rectify = lambda rgb: rgb; semantic.unbend = boom; semantic.UNBEND = Path(__file__)
+        try:
+            self.assertIs(semantic.deskew(photo), photo)
+        finally:
+            semantic.rectify, semantic.unbend, semantic.UNBEND = saved
 
 
 class FlattenTests(unittest.TestCase):

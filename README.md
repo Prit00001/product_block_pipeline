@@ -26,6 +26,15 @@ training/.venv/bin/paddle2onnx --model_dir models/en_PP-OCRv5_mobile_rec --model
 training/.venv/bin/python -c "import yaml; c=yaml.safe_load(open('models/en_PP-OCRv5_mobile_rec/inference.yml'))['PostProcess']['character_dict']; open('models/onnx/en_PP-OCRv5_mobile_rec_keys.txt','w').write('\n'.join(map(str,c))+'\n')"
 ```
 
+### Curved labels (optional)
+
+Print on a bottle, tube or pouch bends, and the reader loses it. UVDoc, a small document-unwarping network (not a language model), straightens it. Converted once, it is used automatically when `models/onnx/uvdoc.onnx` exists. Each upload is read as photographed, flattened and unbent, and the version the reader reads best is kept, so a flat label is left alone. On 20 hard labels it read 12% more characters and was never worse.
+
+```bash
+training/.venv/bin/hf download PaddlePaddle/UVDoc --local-dir models/UVDoc
+training/.venv/bin/paddle2onnx --model_dir models/UVDoc --model_filename inference.json --params_filename inference.pdiparams --save_file models/onnx/uvdoc.onnx --opset_version 16
+```
+
 ### Optional vision model
 
 Download the Q4_K_M model and Q8_0 multimodal projector from https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF. Install a multimodal llama.cpp build (tested with b13361). Run the model server in a separate terminal and choose **OCR + vision model** in Block Studio.

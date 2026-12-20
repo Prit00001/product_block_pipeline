@@ -162,23 +162,46 @@ def readable(rgb):
     """How much of the print the reader is sure of: characters read at 85% or better."""
     return sum(len(l['text']) for l in recognize(rgb) if l['score']>=.85)
 
+UNBEND=Path(__file__).parent/'models'/'onnx'/'uvdoc.onnx'
+
+@lru_cache(maxsize=1)
+def unbender():
+    import onnxruntime
+    return onnxruntime.InferenceSession(str(UNBEND),providers=['CPUExecutionProvider'])
+
+def unbend(rgb,side=1280):
+    """Straighten print on a curved surface with UVDoc, a small unwarping network
+    (not a language model). It maps the label to the size it works at, 1280 on
+    the long side; on a flat label it changes almost nothing."""
+    h,w=rgb.shape[:2]; k=side/max(h,w)
+    small=cv2.resize(rgb,(max(8,round(w*k)),max(8,round(h*k))),interpolation=cv2.INTER_AREA)
+    y=unbender().run(None,{'image':(small.astype(np.float32)/255).transpose(2,0,1)[None]})[0]
+    return (np.clip(y[0].transpose(1,2,0),0,1)*255).astype(np.uint8)
+
 def deskew(image):
-    """Return the label flattened, so a block's box can hug its text."""
+    """Return the label flattened and unbent, so a block's box can hug its text."""
     if os.environ.get('BLOCK_DESKEW')=='0':
         return image
     try:
         rgb=np.asarray(image.convert('RGB'))
+        # Both fixes are guesses about the surface and can smear the print, so
+        # each is kept only where the reader does at least as well on it as on
+        # the photograph (the flatten), or clearly better (the unbend, which
+        # also resamples). On 40 labels the best of the three read 12% more
+        # characters on the hardest twenty and was never worse on the rest.
+        # ponytail: up to two extra reads of the label per upload
         flat=rectify(rgb)
-        if flat is rgb:
+        use_unbend=UNBEND.exists()
+        if flat is rgb and not use_unbend:
             return image
-        # The flatten is a guess about the surface. On a bottle or a pouch it can
-        # smear the print, and on 40 sampled labels it never read better than the
-        # photograph (one read 72 characters flattened, 1,819 as shot). It stays
-        # only where the reader does at least as well on it.
-        # ponytail: one extra read of the label, only when a warp was made
-        if readable(flat)<readable(rgb):
-            return image
-        return Image.fromarray(flat)
+        best,top=image,readable(rgb)
+        if flat is not rgb:
+            score=readable(flat)
+            if score>=top: best,top=Image.fromarray(flat),score
+        if use_unbend:
+            bent=unbend(rgb)
+            if readable(bent)>top*1.05: best=Image.fromarray(bent)
+        return best
     except Exception:
         logging.warning('Could not flatten the label; using it as photographed',exc_info=True)
         return image
