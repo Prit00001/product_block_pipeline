@@ -29,7 +29,7 @@ MODEL = 'Qwen2.5-VL-3B-Instruct'
 # a change that leaves this alone is a change no existing batch ever gets.
 from pathlib import Path
 EN_READER=Path(__file__).parent/'models'/'onnx'/'en_PP-OCRv5_mobile_rec.onnx'
-REVISION = 'r12'
+REVISION = 'r13'
 ENGINE = MODEL + ' + PaddleOCR PP-OCRv4 detection, '+('English PP-OCRv5' if EN_READER.exists() else 'PP-OCRv4')+' reading (ONNX), with RapidLayout section checks ' + REVISION
 LABELS.extend(x for x in ['Manufacturing claim','Certification','Origin','Brand','Barcode','QR code','Active ingredients','Excipients','Authorisation holder','Licence number','Composition row'] if x not in LABELS)
 
@@ -770,13 +770,58 @@ def name_the_product(blocks,lines,height):
             block['label']='Product name'
     return blocks
 
-def panels(rgb):
+def text_boxes(rgb):
+    """Where the detector finds print, as boxes; no reading, so it is quick."""
+    found,_=reader()(np.ascontiguousarray(rgb[:,:,::-1]),use_det=True,use_cls=False,use_rec=False)
+    return [list(map(int,[*np.array(q).min(0),*np.array(q).max(0)])) for q in found or []]
+
+def face_cuts(rgb,boxes,step=50):
+    """Cuts between two faces standing side by side with no flat gap between them.
+
+    A cut sits in a band with no print, with print on both sides, where the
+    background changes across the band (a carton edge, the glass of a bottle).
+    The change is what tells a face from the empty space between a table's
+    names and its amounts, which has the same ground on both sides. A line the
+    cut would split, such as a stamp laid across both faces, is allowed in
+    small numbers.
+    """
+    h,w=rgb.shape[:2]
+    if len(boxes)<8: return []
+    tol=max(1,int(.05*len(boxes)))
+    cover=np.zeros(w+1,int)
+    for a,_,c,_ in boxes: cover[max(a,0):min(c,w)]+=1
+    y0=max(min(b[1] for b in boxes),0); y1=min(max(b[3] for b in boxes),h)
+    if y1-y0<.3*h: y0,y1=0,h
+    k=max(6,round(.02*w))
+    sums=np.concatenate([np.zeros((y1-y0,1,3),np.float32),np.cumsum(rgb[y0:y1].astype(np.float32),axis=1)],axis=1)
+    cuts,x=[],0
+    while x<w:
+        if cover[x]>tol:
+            x+=1; continue
+        s=x
+        while x<w and cover[x]<=tol: x+=1
+        if s==0 or x>=w or x-s<2*k: continue
+        # the sharpest change of background inside the band, row by row
+        best,at=0.,None
+        for c in range(s+k,x-k+1):
+            left=(sums[:,c]-sums[:,c-k])/k; right=(sums[:,c+k]-sums[:,c])/k
+            score=float(np.abs(left-right).max(axis=1).mean())
+            if score>best: best,at=score,c
+        if at is None or best<step: continue
+        left=sum(b[2]<=at for b in boxes); right=sum(b[0]>=at for b in boxes)
+        if min(left,right)>=max(3,.15*len(boxes)) and len(boxes)-left-right<=tol:
+            cuts.append(at)
+    return cuts
+
+def panels(rgb,boxes=None):
     """The separate faces of a label shot side by side, as (left, right) spans.
 
-    A gap is a run of columns that is one flat colour from top to bottom with a
-    clear edge of print on both sides (a Left, Back and Right panel on a white
-    sheet). Blocks never cross one. Empty space inside a table has no edges, so
-    it is not a gap, and neither is the margin at the photograph's own sides.
+    Faces are told apart in two ways. A gap is a run of columns that is one
+    flat colour from top to bottom with a clear edge of print on both sides (a
+    Left, Back and Right panel on a white sheet); `face_cuts` finds faces with
+    no such gap, when given where the print is. Blocks never cross either.
+    Empty space inside a table has no edges, so it is not a gap, and neither is
+    the margin at the photograph's own sides.
     """
     g=cv2.cvtColor(rgb,cv2.COLOR_RGB2GRAY).astype(np.float32)
     h,w=g.shape
@@ -791,29 +836,62 @@ def panels(rgb):
         c=g[:,s:x].mean()
         edge=lambda col: (abs(g[:,col]-c)>50).mean()
         if min(edge(max(s-4,0)),edge(min(x+3,w-1)))>=.3: cuts.append((s,x))
+    if not cuts and boxes:
+        cuts=[(c,c) for c in face_cuts(rgb,boxes)]
     spans=[(a,b) for a,b in zip([0]+[e for _,e in cuts],[s for s,_ in cuts]+[w])]
     # ponytail: a sliver between two gaps means a wrong guess; leave the label whole
     return spans if 1<len(spans)<=6 and all(b-a>=.12*w for a,b in spans) else [(0,w)]
 
 def detect(image,use_vlm=True):
     """Blocks for a label; each panel of a multi-panel photograph is read on its own."""
-    spans=panels(np.asarray(image.convert('RGB')))
+    rgb=np.asarray(image.convert('RGB'))
+    lines=recognize(rgb)
+    spans=panels(rgb,[l['box'] for l in lines])
     if len(spans)==1:
-        return detect_panel(image,use_vlm)
+        return detect_panel(image,use_vlm,lines)
     blocks=[]
+    def overlap(box,span): return max(0,min(box[2],span[1])-max(box[0],span[0]))
     for x0,x1 in spans:
-        for block in detect_panel(image.crop((x0,0,x1,image.height)),use_vlm):
+        # Lines are read once on the whole photograph and each goes to the panel
+        # that holds most of it, clipped to that panel (a headline or a stamp laid
+        # across a cut keeps its text and never makes a block cross the cut).
+        mine=[]
+        for l in lines:
+            a,b,c,d=l['box']
+            if max(spans,key=lambda sp:overlap(l['box'],sp))==(x0,x1) and overlap(l['box'],(x0,x1))>0:
+                mine.append(dict(l,box=[max(a,x0)-x0,b,min(c,x1)-x0,d],clipped=a<x0 or c>x1))
+        for block in detect_panel(image.crop((x0,0,x1,image.height)),use_vlm,mine):
             a,b,c,d=block['box']
+            # The layout model runs a region out to the panel's edge; the print
+            # inside it says where the block really stops.
+            held=[l['box'] for l in mine if not l['clipped'] and inside(l['box'],block['box'])]
+            if held and a<=0: a=min(h[0] for h in held)
+            if held and c>=x1-x0: c=max(h[2] for h in held)
             block['box']=[a+x0,b,c+x0,d]
             blocks.append(block)
     return blocks
 
-def detect_panel(image,use_vlm=True):
+def one_box_per_table(blocks):
+    """A table section is one box: its rows, captions and notes are part of it.
+
+    Only where a whole table box exists; rows with no table around them stay.
+    """
+    area=lambda b:(b[2]-b[0])*(b[3]-b[1])
+    def within(a,b):
+        w=max(0,min(a[2],b[2])-max(a[0],b[0])); h=max(0,min(a[3],b[3])-max(a[1],b[1]))
+        return w*h>=.9*area(a)
+    tables=[b for b in blocks if b.get('label')=='Composition table']
+    return [b for b in blocks
+            if not (b.get('label') in ('Composition row','Composition table','Other text')
+                    and any(t is not b and area(b['box'])<area(t['box']) and within(b['box'],t['box'])
+                            for t in tables))]
+
+def detect_panel(image,use_vlm=True,lines=None):
     """Blocks for one label, each carrying how sure the models were."""
     rgb=np.asarray(image.convert('RGB'))
-    lines=recognize(rgb)
+    if lines is None: lines=recognize(rgb)
     blocks=group(image,rgb,lines,use_vlm)
-    blocks=name_the_product(join_centred(one_table(blocks),lines,image.size[0]),lines,image.size[1])
+    blocks=one_box_per_table(name_the_product(join_centred(one_table(blocks),lines,image.size[0]),lines,image.size[1]))
     for block in blocks:
         covered=sorted((l for l in lines if inside(l['box'],block['box'])),
                        key=lambda l:(l['box'][1],l['box'][0]))
