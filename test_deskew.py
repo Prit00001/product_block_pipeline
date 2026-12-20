@@ -5,7 +5,8 @@ import unittest
 import cv2
 import numpy as np
 
-from semantic import flatten_transform
+import semantic
+from semantic import flatten_transform, survives
 
 
 def fanned(count=14, w=900, h=1500):
@@ -24,6 +25,40 @@ def angles_after(H, segments):
     moved = cv2.perspectiveTransform(ends, H).reshape(-1, 2, 2)
     step = moved[:, 1]-moved[:, 0]
     return np.degrees(np.arctan2(step[:, 1], step[:, 0]))
+
+
+class SurvivesTests(unittest.TestCase):
+    def test_a_warp_that_empties_the_canvas_is_refused(self):
+        before = np.full((200, 300, 3), 255, np.uint8)
+        before[40:160, 40:260] = 0
+        blank = np.full((400, 600, 3), 255, np.uint8)
+        blank[0:4, 0:30] = 0
+        self.assertFalse(survives(before, blank))
+        self.assertTrue(survives(before, before.copy()))
+
+
+class DeskewChoiceTests(unittest.TestCase):
+    """The flatten is kept only if the reader does at least as well on it."""
+
+    def run_with(self, original_reads, flat_reads):
+        from PIL import Image
+        photo = Image.new('RGB', (40, 30), 'white')
+        warped = np.zeros((30, 40, 3), np.uint8)
+        saved = semantic.rectify, semantic.readable
+        reads = {id(None): 0}
+        semantic.rectify = lambda rgb: warped
+        semantic.readable = lambda rgb: flat_reads if rgb is warped else original_reads
+        try:
+            return semantic.deskew(photo) is photo
+        finally:
+            semantic.rectify, semantic.readable = saved
+
+    def test_worse_flatten_is_refused(self):
+        self.assertTrue(self.run_with(original_reads=100, flat_reads=20))
+
+    def test_equal_or_better_flatten_is_kept(self):
+        self.assertFalse(self.run_with(original_reads=100, flat_reads=100))
+        self.assertFalse(self.run_with(original_reads=100, flat_reads=300))
 
 
 class FlattenTests(unittest.TestCase):
@@ -48,3 +83,19 @@ class FlattenTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipUnless(__import__('os').path.exists('/System/Library/Fonts/Supplemental/Arial.ttf'), 'needs Arial')
+class SidewaysTests(unittest.TestCase):
+    def test_a_label_turned_on_its_side_is_turned_back(self):
+        from PIL import Image, ImageDraw, ImageFont
+        from semantic import quarter_turns
+        font = ImageFont.truetype('/System/Library/Fonts/Supplemental/Arial.ttf', 30)
+        page = Image.new('RGB', (900, 700), 'white')
+        draw = ImageDraw.Draw(page)
+        for i, text in enumerate(['Keep out of reach of children', 'Store in a cool dry place', 'Take two capsules daily',
+                                  'Ingredients: rice flour, gelatin', 'Do not exceed the stated dose', 'Suitable for vegetarians'] * 2):
+            draw.text((40, 30 + i*52), text, fill='black', font=font)
+        self.assertEqual(quarter_turns(np.asarray(page)), 0)
+        self.assertEqual(quarter_turns(np.asarray(page.rotate(-90, expand=True))), 270)
+        self.assertEqual(quarter_turns(np.asarray(page.rotate(90, expand=True))), 90)
