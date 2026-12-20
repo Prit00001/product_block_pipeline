@@ -84,8 +84,16 @@ def rectify(rgb):
     H=np.array([[1,0,-x0],[0,1,-y0],[0,0,1]])@H
     if not (0<out_w<8000 and 0<out_h<8000):
         return rgb
-    return cv2.warpPerspective(rgb,H,(out_w,out_h),flags=cv2.INTER_CUBIC,
-                               borderMode=cv2.BORDER_CONSTANT,borderValue=(255,255,255))
+    out=cv2.warpPerspective(rgb,H,(out_w,out_h),flags=cv2.INTER_CUBIC,
+                            borderMode=cv2.BORDER_CONSTANT,borderValue=(255,255,255))
+    # A bad fit can squeeze the label into a sliver on a blank canvas: 48 of
+    # 1,861 uploads came out empty. A photograph left tilted beats that.
+    return out if survives(rgb,out) else rgb
+
+def survives(before,after,floor=.3):
+    """Whether a warp kept at least `floor` of the print that was in the photograph."""
+    ink=lambda a:int((cv2.cvtColor(a,cv2.COLOR_RGB2GRAY)<235).sum())
+    return ink(after)>=floor*max(ink(before),1)
 
 def flatten_transform(segments,w,h):
     """Homography that makes printed text lines parallel and level, or None."""
@@ -118,12 +126,59 @@ def flatten_transform(segments,w,h):
     zoom=min(1.0,2.2*w/max(bx1-bx0,1e-6),2.2*h/max(by1-by0,1e-6))
     return np.array([[zoom,0,0],[0,zoom,0],[0,0,1]])@H
 
+def quarter_turns(rgb):
+    """Clockwise turns (0, 90, 180 or 270) that make a photograph's text read left to right.
+
+    The detector's boxes say whether lines run across or up the picture; a few
+    of the widest are then read both ways round and the better reading wins.
+    Anything unclear is left alone: a wrong turn costs more than a missed one.
+    """
+    scale=min(1.,960/max(rgb.shape[:2]))
+    small=cv2.resize(rgb,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA) if scale<1 else rgb
+    boxes,_=reader().text_det(np.ascontiguousarray(small[:,:,::-1]))
+    if boxes is None or len(boxes)<4:
+        return 0
+    spans=[]
+    for quad in boxes:
+        x0,y0=np.maximum(np.floor(quad.min(0)).astype(int),0); x1,y1=np.ceil(quad.max(0)).astype(int)
+        if x1-x0>=8 and y1-y0>=8:
+            spans.append(((x1-x0)*(y1-y0),x0,y0,x1,y1))
+    spans=sorted(spans,reverse=True)[:12]
+    if len(spans)<4:
+        return 0
+    bgr=np.ascontiguousarray(small[:,:,::-1])
+    sideways=sum((y1-y0)>1.5*(x1-x0) for _,x0,y0,x1,y1 in spans)*2>len(spans)
+    crops=[bgr[y0:y1,x0:x1] for _,x0,y0,x1,y1 in spans if (y1-y0>1.5*(x1-x0))==sideways]
+    def read(images):
+        found,_=reader().text_rec(images)
+        return sum(float(score)*len(text) for text,score in found or [])
+    if sideways:
+        right,left=read([np.rot90(c,-1) for c in crops]),read([np.rot90(c,1) for c in crops])
+        return 90 if right>1.25*left else 270 if left>1.25*right else 0
+    flat,upside=read(crops),read([np.rot90(c,2) for c in crops])
+    return 180 if upside>1.5*flat else 0
+
+def readable(rgb):
+    """How much of the print the reader is sure of: characters read at 85% or better."""
+    return sum(len(l['text']) for l in recognize(rgb) if l['score']>=.85)
+
 def deskew(image):
     """Return the label flattened, so a block's box can hug its text."""
     if os.environ.get('BLOCK_DESKEW')=='0':
         return image
     try:
-        return Image.fromarray(rectify(np.asarray(image.convert('RGB'))))
+        rgb=np.asarray(image.convert('RGB'))
+        flat=rectify(rgb)
+        if flat is rgb:
+            return image
+        # The flatten is a guess about the surface. On a bottle or a pouch it can
+        # smear the print, and on 40 sampled labels it never read better than the
+        # photograph (one read 72 characters flattened, 1,819 as shot). It stays
+        # only where the reader does at least as well on it.
+        # ponytail: one extra read of the label, only when a warp was made
+        if readable(flat)<readable(rgb):
+            return image
+        return Image.fromarray(flat)
     except Exception:
         logging.warning('Could not flatten the label; using it as photographed',exc_info=True)
         return image
@@ -614,6 +669,53 @@ OCR [id, normalized box, text]: """+json.dumps(entries,ensure_ascii=False)
     if message['finish_reason']=='length': raise ValueError('Model output exceeded the response budget')
     return json.loads(message['message']['content'])['groups']
 
+def one_table(blocks):
+    """A nutrition panel is one box: its heading and its rows are not blocks of their own."""
+    tables=[b for b in blocks if b['label']=='Composition table']
+    def over(a,b):
+        return min(a[2],b[2])-max(a[0],b[0])>0
+    drop=set()
+    for i,t in enumerate(tables):
+        for j,u in enumerate(tables):
+            if i==j or id(t) in drop or id(u) in drop:
+                continue
+            ta,ua=t['box'],u['box']
+            h=ta[3]-ta[1]
+            # a bare heading directly above the panel it names
+            if TABLE_HEADING.fullmatch(t['text'].strip()) and over(ta,ua) and -h<=ua[1]-ta[3]<=2*h and ua[3]-ua[1]>h:
+                u['box']=bounds([ta,ua]); drop.add(id(t))
+    blocks=[b for b in blocks if id(b) not in drop]
+    # ponytail: one or two rows inside a panel are slices of it, not rows; three or more stay
+    panels=[t['box'] for t in blocks if t['label']=='Composition table']
+    def rows_in(p):
+        return [r for r in blocks if r['label']=='Composition row' and inside(r['box'],p)]
+    thin=[p for p in panels if len(rows_in(p))<=2]
+    return [b for b in blocks if not (b['label']=='Composition row'
+            and any(inside(b['box'],p) for p in thin))]
+
+def join_centred(blocks,lines,width):
+    """Centred lines printed one under the next are one title, not several."""
+    def height(b):
+        hs=[l['box'][3]-l['box'][1] for l in lines if inside(l['box'],b['box'])]
+        return median(hs) if hs else 0
+    out=[]
+    for b in sorted(blocks,key=lambda b:(b['box'][1],b['box'][0])):
+        a=out[-1] if out else None
+        if a and a['label'] in ('Other text','Product name') and b['label'] in ('Other text','Product name') \
+                and not a.get('container') and not b.get('container'):
+            ha,hb=height(a),height(b)
+            gap=b['box'][1]-a['box'][3]
+            ca,cb=(a['box'][0]+a['box'][2])/2,(b['box'][0]+b['box'][2])/2
+            # same print size, tight gap, centres in line but left edges not:
+            # a left-aligned stack of notes has the opposite pattern
+            if ha and hb and abs(ha-hb)<=.12*max(ha,hb) and -.3*min(ha,hb)<=gap<=.6*min(ha,hb) \
+                    and abs(ca-cb)<=.02*width and abs(a['box'][0]-b['box'][0])>.02*width:
+                a['box']=bounds([a['box'],b['box']])
+                a['label']='Product name' if 'Product name' in (a['label'],b['label']) else a['label']
+                continue
+        out.append(b)
+    return out
+
 def name_the_product(blocks,lines,height):
     """Label the product's name: the big print near the top of the label.
 
@@ -644,7 +746,8 @@ def detect(image,use_vlm=True):
     """Blocks for one label, each carrying how sure the models were."""
     rgb=np.asarray(image.convert('RGB'))
     lines=recognize(rgb)
-    blocks=name_the_product(group(image,rgb,lines,use_vlm),lines,image.size[1])
+    blocks=group(image,rgb,lines,use_vlm)
+    blocks=name_the_product(join_centred(one_table(blocks),lines,image.size[0]),lines,image.size[1])
     for block in blocks:
         covered=sorted((l for l in lines if inside(l['box'],block['box'])),
                        key=lambda l:(l['box'][1],l['box'][0]))

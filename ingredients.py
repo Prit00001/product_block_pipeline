@@ -37,6 +37,7 @@ def ingredient_spans(lines):
         standalone = any(pattern.fullmatch(line['text'].strip()) for _, pattern in HEADINGS)
         center = (left + right) / 2
         centered_body = False
+        ended = False
         for i, candidate in candidates:
             x, y, r, d = candidate['box']
             if y <= top + height * .45 or y <= previous[1] + height * .4:
@@ -57,12 +58,19 @@ def ingredient_spans(lines):
                 break
             if d-y > height*(2.2 if standalone else 1.65):
                 break
+            # A full stop ends the list only if a new sentence follows. A label
+            # printed in lower case lists its parts one after another
+            # ("... rapeseed oil." then "salt & vinegar corn hoops (26%): ..."),
+            # and the next sentence there starts with a capital.
+            # ponytail: a capital after the stop is the only test
+            if ended and not candidate['text'].lstrip()[:1].islower():
+                break
             if first:
                 centered_body = centered and not aligned
             ids.append(i)
             previous = candidate['box']
             if candidate['text'].rstrip().endswith(('.', '。')) and not candidate['text'].rstrip().endswith(('mg.', 'g.')):
-                break
+                ended = True
         members = [lines[i] for i in ids]
         if len(members) > 1:
             x, y, r, d = bounds([m['box'] for m in members])

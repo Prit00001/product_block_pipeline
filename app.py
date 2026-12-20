@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, Response
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
-from semantic import detect, preprocess, read_region, recognize, LABELS, ENGINE, REVISION, EN_READER
+from semantic import detect, preprocess, quarter_turns, read_region, recognize, LABELS, ENGINE, REVISION, EN_READER
 from feedback import correction_examples, apply_examples
 from concurrent.futures import ThreadPoolExecutor
 import logging
@@ -135,8 +135,13 @@ def process(data,name,directory,background=False,mode="vision",batch=None,batch_
             im=ImageOps.exif_transpose(src).convert('RGBA')
             base=Image.new('RGB',im.size,'white')
             base.paste(im,mask=im.getchannel('A'))
+            options=dict(options or {})
+            # A photograph taken on its side is turned upright first, unless the
+            # person chose a turn themselves.
+            if options.pop('auto',False) and not options.get('rotate'):
+                options['rotate']=quarter_turns(np.asarray(base))
             # Store the flattened label: every box refers to the saved image.
-            base=preprocess(base,**(options or {}))
+            base=preprocess(base,**options)
     except (ValueError,OSError,Image.DecompressionBombError): raise HTTPException(422,'Use a JPEG, PNG or WebP up to 24 megapixels')
     inferred=[] if background else detect(base,use_vlm=mode=="vision")
     blocks,count=learn(base,inferred,directory) if not background else ([],0)
@@ -222,13 +227,13 @@ def regroup_folder(request:Request):
     return {'queued':True}
 
 @app.post('/upload')
-async def upload(request:Request,name:str,background:bool=True,mode:str='vision',batch:str|None=None,batch_name:str|None=None,flatten:bool=True,rotate:int=0,upscale:int=1,contrast:bool=False,sharpen:bool=False):
+async def upload(request:Request,name:str,background:bool=True,mode:str='vision',batch:str|None=None,batch_name:str|None=None,flatten:bool=True,rotate:int=0,upscale:int=1,contrast:bool=False,sharpen:bool=False,auto:bool=True):
     if batch is not None and (len(batch)!=32 or any(c not in '0123456789abcdef' for c in batch)):
         raise HTTPException(422,'Invalid folder upload ID')
     batch_name=Path((batch_name or '').replace(chr(92),'/')).name.strip()[:120] or 'Folder'
     if mode not in ('vision','layout'): raise HTTPException(422,'Unknown annotation mode')
     if rotate not in (0,90,180,270) or upscale not in (1,2,3): raise HTTPException(422,'Unknown preprocessing option')
-    options=dict(flatten=flatten,rotate=rotate,upscale=upscale,contrast=contrast,sharpen=sharpen)
+    options=dict(flatten=flatten,rotate=rotate,upscale=upscale,contrast=contrast,sharpen=sharpen,auto=auto)
     data=bytearray()
     async for chunk in request.stream():
         data.extend(chunk)

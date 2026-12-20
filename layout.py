@@ -42,7 +42,7 @@ def category(t):
         return label
     for label,pat in PATTERNS:
         if pat.search(t):return label
-    if re.search(r'^\d+\s*(?:tablets|capsules|servings|g\b|ml\b)|^food supplement|^dietary supplement|^net (?:wt|weight)',t,re.I): return 'Pack description'
+    if re.search(r'^\d+\s*(?:tablets|capsules|servings|g\b|ml\b)|^food supplement|^net (?:wt|weight)',t,re.I): return 'Pack description'
     if re.search(r'vegan|vegetarian|gluten[ -]?free|non[ -]?gmo',t,re.I):return 'Dietary suitability'
     if re.search(r'^for (?:women|men)\b',t,re.I):return 'Product purpose'
     if re.search(r'^gmp\b|^certified',t,re.I):return 'Certification'

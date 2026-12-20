@@ -122,6 +122,16 @@ class CentredHeadingTests(unittest.TestCase):
         self.assertEqual(len(rows), 4)
 
 
+class PackLineTests(unittest.TestCase):
+    """"Dietary supplement" is its own box, apart from the capsule count."""
+
+    def test_dietary_supplement_stays_apart_from_count(self):
+        from layout import layout
+        lines = [line('DIETARY SUPPLEMENT', 20, 10, 200), line('30 CAPSULES', 20, 32, 200)]
+        blocks = layout(lines, [], 400, 600)
+        self.assertEqual([b['text'] for b in blocks], ['DIETARY SUPPLEMENT', '30 CAPSULES'])
+
+
 class HeadingSplitTests(unittest.TestCase):
     """A line break alone must not open a block; a new heading must."""
 
