@@ -249,16 +249,33 @@ def valid_box(box,width,height):
     if not(0<=x<r<=width and 0<=y<d<=height): raise HTTPException(422,'The box must lie inside the image')
     return box
 
+def bounds(poly):
+    xs,ys=[p[0] for p in poly],[p[1] for p in poly]
+    return [min(xs),min(ys),max(xs),max(ys)]
+
+def valid_poly(poly,width,height):
+    """A block outlined by hand: three or more whole-number points inside the image."""
+    if not isinstance(poly,list) or not 3<=len(poly)<=200 or not all(isinstance(p,list) and len(p)==2 and all(type(v)==int for v in p) for p in poly):
+        raise HTTPException(422,'A shape is three or more points, each two whole numbers')
+    x,y,r,d=bounds(poly)
+    if not(0<=x<r<=width and 0<=y<d<=height): raise HTTPException(422,'The shape must lie inside the image')
+    # ponytail: only a zero area is refused; a self-crossing outline is the person's to fix
+    if sum(a[0]*b[1]-b[0]*a[1] for a,b in zip(poly,poly[1:]+poly[:1]))==0: raise HTTPException(422,'The shape has no area')
+    return poly
+
 @app.post('/read/{i}')
 async def read_box(i:str,request:Request):
     """Read the words inside a box drawn by hand."""
     p=metadata(request,i)
     obj=read_metadata(p)
     body=await request.json()
-    box=valid_box(body.get('box') if isinstance(body,dict) else None,obj['width'],obj['height'])
+    if not isinstance(body,dict): raise HTTPException(422)
+    poly=body.get('poly')
+    if poly is not None: box=bounds(valid_poly(poly,obj['width'],obj['height']))
+    else: box=valid_box(body.get('box'),obj['width'],obj['height'])
     def run():
         with Image.open(p.with_suffix('.png')) as im:
-            return read_region(im,box)
+            return read_region(im,box,poly)
     return await run_in_threadpool(run)
 
 def carried(blocks,crop,rotate,size,new_size):
@@ -272,13 +289,25 @@ def carried(blocks,crop,rotate,size,new_size):
             x,y,r,d=max(x,cx)-cx,max(y,cy)-cy,min(r,cr)-cx,min(d,cd)-cy
             if r-x<2 or d-y<2: continue
         W,H=(crop[2]-crop[0],crop[3]-crop[1]) if crop else (w,h)
+        turn={90:lambda q:[H-q[1],q[0]],180:lambda q:[W-q[0],H-q[1]],270:lambda q:[q[1],W-q[0]]}.get(rotate,lambda q:q)
+        pts=None
+        if b.get('poly'):
+            # ponytail: a shape cut by the crop is flattened onto its edge, not clipped
+            pts=[turn([min(max(px,crop[0]),crop[2])-crop[0],min(max(py,crop[1]),crop[3])-crop[1]] if crop else [px,py]) for px,py in b['poly']]
         if rotate==90: x,y,r,d=H-d,x,H-y,r
         elif rotate==180: x,y,r,d=W-r,H-d,W-x,H-y
         elif rotate==270: x,y,r,d=y,W-r,d,W-x
         if rotate in (90,270): W,H=H,W
         kx,ky=new_size[0]/W,new_size[1]/H
         box=[max(0,round(x*kx)),max(0,round(y*ky)),min(new_size[0],round(r*kx)),min(new_size[1],round(d*ky))]
-        if box[2]>box[0] and box[3]>box[1]: out.append(dict(b,box=box))
+        if box[2]>box[0] and box[3]>box[1]:
+            kept=dict(b,box=box)
+            kept.pop('poly',None)
+            if pts:
+                pts=[[min(new_size[0],max(0,round(px*kx))),min(new_size[1],max(0,round(py*ky)))] for px,py in pts]
+                if len({tuple(p) for p in pts})>=3:
+                    kept.update(poly=pts,box=bounds(pts))
+            out.append(kept)
     return out
 
 @app.post('/edit/{i}')
@@ -367,6 +396,9 @@ async def edit(i:str,request:Request):
         if not isinstance(box,list) or len(box)!=4 or not all(type(v)==int for v in box): raise HTTPException(422)
         x,y,r,d=box
         if not(0<=x<r<=obj['width'] and 0<=y<d<=obj['height']): raise HTTPException(422)
+        # A shape outlined by hand: its box is always the box around it.
+        if b.get('poly') is not None: b['box']=bounds(valid_poly(b['poly'],obj['width'],obj['height']))
+        else: b.pop('poly',None)
     with lock:
         obj=json.loads(p.read_text())
         if obj.get('state') in ('queued','processing'): raise HTTPException(409,'Annotation is running')
@@ -397,7 +429,7 @@ def write_annotations(rows, destination):
             keys.add(key)
             json.dump(key,file,ensure_ascii=False)
             file.write(': ')
-            json.dump([{'box':b['box'],'text':b['text']} for b in info['blocks']],file,ensure_ascii=False)
+            json.dump([{'box':b['box'],'text':b['text'],**({'poly':b['poly']} if b.get('poly') else {})} for b in info['blocks']],file,ensure_ascii=False)
         file.write('\n}\n')
 
 def export_rows(directory, partial=False,batch=None):

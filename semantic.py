@@ -12,7 +12,7 @@ from statistics import median
 
 import cv2
 import numpy as np
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from rapidocr_onnxruntime import RapidOCR
 from rapid_layout import ModelType, RapidLayout
 from rapid_layout.utils.typings import RapidLayoutInput
@@ -275,9 +275,14 @@ def recognize(rgb):
                                             row[3] if len(row)>3 else None,d-y)))
     return lines
 
-def read_region(image,box):
-    """The text inside one box a person drew, in reading order."""
+def read_region(image,box,poly=None):
+    """The text inside one box (or outline) a person drew, in reading order."""
     crop=image.convert('RGB').crop(tuple(box))
+    if poly:
+        # Everything outside the outline is painted white, so a neighbour's words are not read.
+        mask=Image.new('L',crop.size,0)
+        ImageDraw.Draw(mask).polygon([(px-box[0],py-box[1]) for px,py in poly],fill=255)
+        crop=Image.composite(crop,Image.new('RGB',crop.size,'white'),mask)
     # ponytail: one fixed enlargement for small boxes; the reader misses
     # print only a few pixels high, and a white margin lets it find the
     # edge letters (see reread).
