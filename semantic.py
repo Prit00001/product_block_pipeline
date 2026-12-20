@@ -770,7 +770,45 @@ def name_the_product(blocks,lines,height):
             block['label']='Product name'
     return blocks
 
+def panels(rgb):
+    """The separate faces of a label shot side by side, as (left, right) spans.
+
+    A gap is a run of columns that is one flat colour from top to bottom with a
+    clear edge of print on both sides (a Left, Back and Right panel on a white
+    sheet). Blocks never cross one. Empty space inside a table has no edges, so
+    it is not a gap, and neither is the margin at the photograph's own sides.
+    """
+    g=cv2.cvtColor(rgb,cv2.COLOR_RGB2GRAY).astype(np.float32)
+    h,w=g.shape
+    flat=g.std(0)<12
+    cuts,x=[],0
+    while x<w:
+        if not flat[x]:
+            x+=1; continue
+        s=x
+        while x<w and flat[x]: x+=1
+        if s==0 or x==w or x-s<max(8,round(.015*w)): continue
+        c=g[:,s:x].mean()
+        edge=lambda col: (abs(g[:,col]-c)>50).mean()
+        if min(edge(max(s-4,0)),edge(min(x+3,w-1)))>=.3: cuts.append((s,x))
+    spans=[(a,b) for a,b in zip([0]+[e for _,e in cuts],[s for s,_ in cuts]+[w])]
+    # ponytail: a sliver between two gaps means a wrong guess; leave the label whole
+    return spans if 1<len(spans)<=6 and all(b-a>=.12*w for a,b in spans) else [(0,w)]
+
 def detect(image,use_vlm=True):
+    """Blocks for a label; each panel of a multi-panel photograph is read on its own."""
+    spans=panels(np.asarray(image.convert('RGB')))
+    if len(spans)==1:
+        return detect_panel(image,use_vlm)
+    blocks=[]
+    for x0,x1 in spans:
+        for block in detect_panel(image.crop((x0,0,x1,image.height)),use_vlm):
+            a,b,c,d=block['box']
+            block['box']=[a+x0,b,c+x0,d]
+            blocks.append(block)
+    return blocks
+
+def detect_panel(image,use_vlm=True):
     """Blocks for one label, each carrying how sure the models were."""
     rgb=np.asarray(image.convert('RGB'))
     lines=recognize(rgb)
