@@ -118,9 +118,14 @@ class ImageEdits(unittest.TestCase):
         self.assertEqual(self.post(dict(reset=True))[0], 409)
 
     def test_read_box_reads_only_inside_it(self):
-        with mock.patch.object(app, 'read_region', lambda im, box: {'text': 'x', 'size': im.size, 'box': box}):
+        with mock.patch.object(app, 'read_region', lambda im, box, poly=None: {'text': 'x', 'size': im.size, 'box': box, 'poly': poly}):
             code, r = self.call(app.read_box, {'box': [10, 10, 60, 40]})
-        self.assertEqual(r['box'], [10, 10, 60, 40])
+            self.assertEqual(r['box'], [10, 10, 60, 40])
+            self.assertIsNone(r['poly'])
+            # An outline is read through its own box, and must lie inside the image.
+            code, r = self.call(app.read_box, {'poly': [[10, 10], [60, 10], [30, 40]]})
+            self.assertEqual((r['box'], r['poly']), ([10, 10, 60, 40], [[10, 10], [60, 10], [30, 40]]))
+            self.assertEqual(self.call(app.read_box, {'poly': [[10, 10], [60, 10]]})[0], 422)
         self.assertEqual(self.call(app.read_box, {'box': [10, 10, 5, 40]})[0], 422)
 
 

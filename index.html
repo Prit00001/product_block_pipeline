@@ -8,14 +8,14 @@
 <p role="status" id="status"></p><div id="batchControls" class="row" hidden><label for="batches">Review batch</label><select id="batches"><option value="">All workspace images</option></select></div><p id="jobs" role="status"></p><p id="learning" role="status"></p><button id="applyFeedback" class="secondary" hidden>Apply saved corrections to unreviewed images</button> <button id="folderExport" hidden>Download 76-image folder JSON</button> <span id="examples" class="row" hidden></span> <button id="regroup" hidden>Regroup existing images</button><div id="errors" role="alert"></div>
 <section id="review" hidden><div class="row bar"><select id="images" aria-label="Current image"></select><a id="download" class="action" href="/export">Download annotations JSON</a></div>
 <div class="grid" id="editor"><div class="panel"><div class="row bar"><h2>Image review</h2><button id="overlay" class="secondary">Hide boxes</button></div><div class="canvaswrap"><canvas id="canvas" aria-label="Original image with numbered block outlines"></canvas></div><details id="tools"><summary>Edit this image</summary><div class="row"><button class="secondary" id="cropBtn">Crop</button><label>Rotate <select id="eRotate"><option value="0">none</option><option value="90">90° right</option><option value="180">180°</option><option value="270">90° left</option></select></label><label>Enlarge <select id="eUpscale"><option value="1">×1</option><option value="2">×2</option><option value="3">×3</option></select></label><label><input type="checkbox" id="eContrast"> Boost contrast</label><label><input type="checkbox" id="eSharpen"> Sharpen</label><label><input type="checkbox" id="eFlatten"> Flatten perspective</label></div><div class="row"><button id="applyEdit">Apply</button><button class="secondary" id="redoEdit">Apply and find blocks again</button><button class="secondary" id="resetEdit" hidden>Back to the original image</button></div><small id="editHint">Crop: press Crop, then drag over the part to keep. Apply keeps your blocks and moves them with the picture; flattening the perspective always finds the blocks again. The original is kept.</small></details></div>
-<div class="panel"><h2 id="count">Blocks</h2><div class="row"><button class="secondary" id="add">Draw block</button><button id="save" disabled>Save edits</button></div><p id="hint">Select a box to review its label and boundaries.</p><div id="list"></div></div></div></section></main>
+<div class="panel"><h2 id="count">Blocks</h2><div class="row"><button class="secondary" id="add">Draw block</button><button class="secondary" id="addShape">Draw shape</button><button id="save" disabled>Save edits</button></div><p id="hint">Select a block to review its label. Drag a corner to reshape it; double-click an edge to add a corner, or a corner to remove it.</p><div id="list"></div></div></div></section></main>
 <script>
 const $=id=>document.getElementById(id);
 const itemIndex=new Map(), imageOptions=new Map(), batchOptions=new Set();
 let activeBatch="";
 function inBatch(item){return !activeBatch||item.batch===activeBatch}
 function ready(item){return !item.state||item.state==="ready"}
-let items=[],labels=[],current,picture,selected=-1,mode=null,anchor=null,drag=null,show=true,dirty=false,busy=false;
+let items=[],labels=[],current,picture,selected=-1,mode=null,anchor=null,drag=null,pend=[],moving=null,show=true,dirty=false,busy=false;
 function exportReady(){return !dirty&&items.some(o=>inBatch(o)&&ready(o))}
 function changed(value=true){dirty=value;$('save').disabled=!value;$('download').hidden=!exportReady()}
 function notify(s){$('status').textContent=s}
@@ -33,12 +33,21 @@ async function initialize(){
 }
 function scoped(url,opts={}){return fetch(url,{...opts,headers:{...opts.headers,'X-Block-Workspace':workspaceKey}})}
 async function request(url,opts){const r=await scoped(url,opts);if(!r.ok){let msg;try{msg=(await r.json()).detail}catch{}throw Error(typeof msg==='string'?msg:'Request failed ('+r.status+')')}return r.json()}
+// A block is a rectangle until someone moves a corner; then it keeps its own outline in poly, and box stays the box around it.
+const corners=b=>b.poly||[[b.box[0],b.box[1]],[b.box[2],b.box[1]],[b.box[2],b.box[3]],[b.box[0],b.box[3]]];
+const hull=p=>[Math.min(...p.map(q=>q[0])),Math.min(...p.map(q=>q[1])),Math.max(...p.map(q=>q[0])),Math.max(...p.map(q=>q[1]))];
+const area=p=>Math.abs(p.reduce((s,q,i)=>{const n=p[(i+1)%p.length];return s+q[0]*n[1]-n[0]*q[1]},0))/2;
+function inside(p,[x,y]){let n=false;for(let i=0,j=p.length-1;i<p.length;j=i++)if((p[i][1]>y)!==(p[j][1]>y)&&x<(p[j][0]-p[i][0])*(y-p[i][1])/(p[j][1]-p[i][1])+p[i][0])n=!n;return n}
+function outline(g,p){g.beginPath();p.forEach(([x,y],i)=>i?g.lineTo(x,y):g.moveTo(x,y));g.closePath();g.stroke()}
+function setShape(b,p){b.poly=p;b.box=hull(p);b.mine=true;delete b.confidence;delete b.textScore}
 function paint(){
  const c=$('canvas'),g=c.getContext('2d');if(!picture)return;
  g.drawImage(picture,0,0,c.width,c.height);if(!show)return;
- current.blocks.forEach((b,i)=>{const [x,y,r,d]=b.box,size=Math.max(11,c.width/65);g.strokeStyle=i===selected?'#e66a26':{good:'#007e74',fair:'#b07d16',poor:'#b4452a',mine:'#6b7a80'}[grade(b)];g.fillStyle=g.strokeStyle;g.lineWidth=Math.max(2,size/6);g.strokeRect(x,y,r-x,d-y);g.font='bold '+size+'px Arial';const width=g.measureText(i+1).width+6,left=x>=width+2?x-width-2:x,top=left===x?Math.max(0,y-size-4):y;g.fillRect(left,top,width,size+4);g.fillStyle='white';g.fillText(i+1,left+3,top+size)});
+ current.blocks.forEach((b,i)=>{const P=corners(b),[x,y]=P.reduce((m,q)=>q[1]<m[1]||q[1]===m[1]&&q[0]<m[0]?q:m),size=Math.max(11,c.width/65);g.strokeStyle=i===selected?'#e66a26':{good:'#007e74',fair:'#b07d16',poor:'#b4452a',mine:'#6b7a80'}[grade(b)];g.fillStyle=g.strokeStyle;g.lineWidth=Math.max(2,size/6);outline(g,P);g.font='bold '+size+'px Arial';const width=g.measureText(i+1).width+6,left=x>=width+2?x-width-2:x,top=left===x?Math.max(0,y-size-4):y;g.fillRect(left,top,width,size+4);g.fillStyle='white';g.fillText(i+1,left+3,top+size)});
+ if(mode===null&&current.blocks[selected]){const hs=Math.max(5,c.width/220);g.lineWidth=Math.max(2,c.width/500);g.strokeStyle='#e66a26';g.fillStyle='white';corners(current.blocks[selected]).forEach(([x,y])=>{g.fillRect(x-hs,y-hs,2*hs,2*hs);g.strokeRect(x-hs,y-hs,2*hs,2*hs)})}
+ if(mode==='shape'&&pend.length){g.strokeStyle='#e66a26';g.lineWidth=Math.max(2,c.width/400);g.beginPath();pend.forEach(([x,y],i)=>i?g.lineTo(x,y):g.moveTo(x,y));if(drag)g.lineTo(drag[0],drag[1]);g.stroke();pend.forEach(([x,y],i)=>{g.beginPath();g.arc(x,y,i?4:9,0,7);g.stroke()})}
  if(cropBox){const [x,y,r,d]=cropBox;g.save();g.fillStyle='rgba(20,30,28,.45)';g.fillRect(0,0,c.width,y);g.fillRect(0,d,c.width,c.height-d);g.fillRect(0,y,x,d-y);g.fillRect(r,y,c.width-r,d-y);g.setLineDash([8,6]);g.strokeStyle='#1d6fd8';g.lineWidth=Math.max(2,c.width/400);g.strokeRect(x,y,r-x,d-y);g.restore()}
- if(drag){g.strokeStyle=mode==='crop'?'#1d6fd8':'#e66a26';g.strokeRect(anchor[0],anchor[1],drag[0]-anchor[0],drag[1]-anchor[1])}
+ if(drag&&anchor){g.strokeStyle=mode==='crop'?'#1d6fd8':'#e66a26';g.strokeRect(anchor[0],anchor[1],drag[0]-anchor[0],drag[1]-anchor[1])}
 }
 // The weaker of the two readings is what makes a block worth checking.
 function weakest(b){const v=[b.confidence,b.textScore].filter(n=>typeof n==='number');return v.length?Math.min(...v):null}
@@ -54,14 +63,14 @@ function badge(b){
    'How sure the layout model was about this region, and how clearly the text read';
  return e}
 function btn(text,fn){const b=document.createElement('button');b.className='secondary';b.textContent=text;b.onclick=fn;return b}
-function drawing(value){mode=value;drag=anchor=null;$('canvas').classList.toggle('drawing',value!==null);$('hint').textContent=value===null?'Select a box to review its label and boundaries.':'Drag from one corner of the block to the opposite corner.';if(value!==null){show=true;$('overlay').textContent='Hide boxes'}}
+function drawing(value){mode=value;drag=anchor=null;pend=[];moving=null;$('canvas').classList.toggle('drawing',value!==null);$('hint').textContent=value===null?'Select a block to review its label. Drag a corner to reshape it; double-click an edge to add a corner, or a corner to remove it.':value==='shape'?'Click each corner of the block in turn. Click the first corner, double-click or press Enter to finish; Esc cancels.':'Drag from one corner of the block to the opposite corner.';if(value!==null){show=true;$('overlay').textContent='Hide boxes'}}
 function blocks(){
  $('count').textContent='Blocks ('+current.blocks.length+')';$('list').replaceChildren();
- current.blocks.forEach((b,i)=>{const row=document.createElement('div'),line=document.createElement('div'),s=document.createElement('select'),t=document.createElement('small');row.className='block'+(i===selected?' active':'');line.className='row';s.ariaLabel='Category for block '+(i+1);labels.forEach(l=>s.add(new Option(l,l)));s.value=b.label;s.onchange=()=>{b.label=s.value;selected=i;changed();blocks()};line.append(btn(String(i+1),()=>{selected=i;blocks()}),s);if(selected===i){line.append(btn('Redraw',()=>drawing(i)),btn('Remove',()=>{current.blocks.splice(i,1);selected=-1;drawing(null);changed();blocks()}))}line.append(badge(b));t.textContent=b.text;row.append(line,t);$('list').append(row)});paint()
+ current.blocks.forEach((b,i)=>{const row=document.createElement('div'),line=document.createElement('div'),s=document.createElement('select'),t=document.createElement('small');row.className='block'+(i===selected?' active':'');line.className='row';s.ariaLabel='Category for block '+(i+1);labels.forEach(l=>s.add(new Option(l,l)));s.value=b.label;s.onchange=()=>{b.label=s.value;selected=i;changed();blocks()};line.append(btn(String(i+1),()=>{selected=i;blocks()}),s);if(selected===i){line.append(btn('Redraw',()=>drawing(i)),...(b.poly?[btn('Make rectangle',()=>{delete b.poly;b.mine=true;changed();readBox(b);blocks()})]:[]),btn('Remove',()=>{current.blocks.splice(i,1);selected=-1;drawing(null);changed();blocks()}))}line.append(badge(b));t.textContent=b.text;row.append(line,t);$('list').append(row)});paint()
 }
 let displayVersion=0, loadingImage=false, cropBox=null;
 // A box drawn by hand has no text until the words inside it are read.
-async function readBox(b){const want=b.box.join(),id=current.id;notify('Reading the text in box '+(current.blocks.indexOf(b)+1)+'…');try{const r=await request('/read/'+id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({box:b.box})});if(current?.id!==id||b.box.join()!==want)return;b.text=r.text;b.textScore=r.textScore;changed();notify(r.text?'':'No text found in that box.')}catch(e){notify(e.message)}if(current?.id===id)blocks()}
+async function readBox(b){const want=JSON.stringify([b.box,b.poly]),id=current.id;notify('Reading the text in box '+(current.blocks.indexOf(b)+1)+'…');try{const r=await request('/read/'+id,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({box:b.box,poly:b.poly})});if(current?.id!==id||JSON.stringify([b.box,b.poly])!==want)return;b.text=r.text;b.textScore=r.textScore;changed();notify(r.text?'':'No text found in that box.')}catch(e){notify(e.message)}if(current?.id===id)blocks()}
 function say(s){notify(s);$('editHint').textContent=s}
 async function editImage(body){
  const redo=body.reannotate||body.flatten;
@@ -123,6 +132,7 @@ $('save').onclick=()=>save().catch(e=>notify(e.message));
 $('images').onchange=async()=>{const id=$('images').value;try{await save();await display(items.find(i=>i.id===id))}catch(e){$('images').value=current.id;notify(e.message)}};
 $('overlay').onclick=()=>{drawing(null);show=!show;$('overlay').textContent=show?'Hide boxes':'Show boxes';paint()};
 $('add').onclick=()=>drawing('new');
+$('addShape').onclick=()=>drawing('shape');
 $('cropBtn').onclick=()=>{cropBox=null;drawing('crop');$('hint').textContent='Drag over the part of the image to keep, then press Apply.'};
 function editBody(){const body={rotate:+$('eRotate').value,upscale:+$('eUpscale').value,contrast:$('eContrast').checked,sharpen:$('eSharpen').checked,flatten:$('eFlatten').checked};if(cropBox)body.crop=cropBox;return body}
 $('applyEdit').onclick=()=>{const body=editBody();if(!cropBox&&!body.rotate&&body.upscale===1&&!body.contrast&&!body.sharpen&&!body.flatten)return say('Choose an edit first: crop, rotate, enlarge, contrast, sharpen or flatten.');editImage(body)};
@@ -130,10 +140,28 @@ $('redoEdit').onclick=()=>editImage({...editBody(),reannotate:true});
 $('resetEdit').onclick=()=>editImage({reset:true});
 const c=$('canvas');
 function pos(e){const r=c.getBoundingClientRect();return [Math.max(0,Math.min(c.width,Math.round((e.clientX-r.left)*c.width/r.width))),Math.max(0,Math.min(c.height,Math.round((e.clientY-r.top)*c.height/r.height)))]}
-c.onpointerdown=e=>{const [x,y]=pos(e);if(mode!==null){anchor=[x,y];c.setPointerCapture(e.pointerId)}else if(show){selected=current.blocks.map((bl,i)=>i).filter(i=>{const [a,b,r,d]=current.blocks[i].box;return x>=a&&x<=r&&y>=b&&y<=d}).sort((i,j)=>{const A=current.blocks[i].box,B=current.blocks[j].box;return (A[2]-A[0])*(A[3]-A[1])-(B[2]-B[0])*(B[3]-B[1])})[0]??-1;blocks();$('list').querySelector('.active')?.scrollIntoView({block:'nearest'})}};
-c.onpointermove=e=>{if(anchor){drag=pos(e);paint()}};
-c.onpointercancel=()=>{drawing(null);paint()};
-c.onpointerup=e=>{if(!anchor)return;const [x,y]=pos(e),[a,b]=anchor,box=[Math.min(a,x),Math.min(b,y),Math.max(a,x),Math.max(b,y)];const m=mode;drawing(null);if(x!==a&&y!==b){if(m==='crop'){cropBox=box;$('hint').textContent='Press Apply to crop to the blue box.'}else{let t;if(m==='new'){selected=current.blocks.length;t={label:'Other text',text:'',box,mine:true};current.blocks.push(t)}else{t=current.blocks[m];t.box=box;t.mine=true;delete t.confidence;delete t.textScore}changed();readBox(t)}}blocks()};
+const tol=()=>12*c.width/c.getBoundingClientRect().width,near=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1]);
+const vertexAt=(b,p)=>corners(b).findIndex(q=>near(q,p)<=tol());
+function edgeAt(b,p){const P=corners(b);let best=null;P.forEach((a,i)=>{const n=P[(i+1)%P.length],dx=n[0]-a[0],dy=n[1]-a[1],t=Math.max(0,Math.min(1,((p[0]-a[0])*dx+(p[1]-a[1])*dy)/(dx*dx+dy*dy||1))),q=[Math.round(a[0]+t*dx),Math.round(a[1]+t*dy)],dist=near(p,q);if(dist<=tol()&&(!best||dist<best.dist))best={i,q,dist}});return best}
+function finishShape(){const p=pend.filter((q,i)=>!i||near(q,pend[i-1])>1);if(p.length>1&&near(p[0],p[p.length-1])<=tol())p.pop();drawing(null);if(p.length<3||area(p)<4){notify('A shape needs at least three corners that enclose some area.');blocks();return}const t={label:'Other text',text:'',mine:true};setShape(t,p);selected=current.blocks.length;current.blocks.push(t);changed();readBox(t);blocks()}
+c.onpointerdown=e=>{const p=pos(e);
+ if(mode==='shape'){if(pend.length>=3&&near(p,pend[0])<=tol())finishShape();else{pend.push(p);paint()}return}
+ if(mode!==null){anchor=p;c.setPointerCapture(e.pointerId);return}
+ if(!show)return;
+ const cur=current.blocks[selected];
+ if(cur){const k=vertexAt(cur,p);if(k>=0){moving={k,pts:corners(cur).map(q=>q.slice()),start:JSON.stringify(corners(cur)),poly:cur.poly,box:cur.box.slice()};c.setPointerCapture(e.pointerId);return}}
+ selected=current.blocks.map((bl,i)=>i).filter(i=>inside(corners(current.blocks[i]),p)).sort((i,j)=>area(corners(current.blocks[i]))-area(corners(current.blocks[j])))[0]??-1;blocks();$('list').querySelector('.active')?.scrollIntoView({block:'nearest'})};
+c.onpointermove=e=>{const p=pos(e);if(moving){const b=current.blocks[selected];moving.pts[moving.k]=p;b.poly=moving.pts;b.box=hull(moving.pts);paint()}else if(anchor||mode==='shape'){drag=p;paint()}};
+c.onpointercancel=()=>{if(moving){const b=current.blocks[selected];if(moving.poly)b.poly=moving.poly;else delete b.poly;b.box=moving.box;moving=null}drawing(null);paint()};
+c.ondblclick=e=>{const p=pos(e);if(mode==='shape'){if(pend.length>=3)finishShape();return}if(mode!==null||!show)return;const b=current.blocks[selected];if(!b)return;const P=corners(b).map(q=>q.slice()),k=vertexAt(b,p);
+ if(k>=0){if(P.length<=3)return notify('A shape keeps at least three corners.');P.splice(k,1);if(area(P)<4)return;setShape(b,P);changed();readBox(b)}
+ else{const ed=edgeAt(b,p);if(!ed)return;P.splice(ed.i+1,0,ed.q);b.poly=P;b.box=hull(P);b.mine=true;changed()}blocks()};
+addEventListener('keydown',e=>{if(mode!=='shape')return;if(e.key==='Escape'){drawing(null);blocks()}else if(e.key==='Enter'&&pend.length>=3)finishShape()});
+c.onpointerup=e=>{if(moving){const b=current.blocks[selected],m=moving,P=m.pts,w=hull(P);moving=null;
+  const undo=()=>{if(m.poly)b.poly=m.poly;else delete b.poly;b.box=m.box};
+  if(JSON.stringify(P)===m.start)undo();else if(area(P)<4||w[2]-w[0]<2||w[3]-w[1]<2){undo();notify('That corner would flatten the block.')}else{setShape(b,P);changed();readBox(b)}
+  blocks();return}
+ if(!anchor)return;const [x,y]=pos(e),[a,b]=anchor,box=[Math.min(a,x),Math.min(b,y),Math.max(a,x),Math.max(b,y)];const m=mode;drawing(null);if(x!==a&&y!==b){if(m==='crop'){cropBox=box;$('hint').textContent='Press Apply to crop to the blue box.'}else{let t;if(m==='new'){selected=current.blocks.length;t={label:'Other text',text:'',box,mine:true};current.blocks.push(t)}else{t=current.blocks[m];t.box=box;delete t.poly;t.mine=true;delete t.confidence;delete t.textScore}changed();readBox(t)}}blocks()};
 async function upload(input){
  if(busy||!labels.length)return;const batch=Array.from(input).filter(f=>/\.(jpe?g|png|webp)$/i.test(f.name));if(!batch.length){notify('Choose JPEG, PNG or WebP images.');return}
  busy=true;$('choose').disabled=$('folderBtn').disabled=true;$('errors').textContent='';$('download').hidden=true;let ok=0;
