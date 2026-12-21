@@ -1,5 +1,9 @@
 # Block Studio: how the whole system works
 
+> New to the project, or revising it to explain to someone? Read
+> [GUIDE.md](GUIDE.md) first: same material in plain language, with how each
+> model works internally and likely questions. This file is the reference.
+
 Block Studio reads photographs of product labels (supplement bottles, pouches,
 cartons, tubes), finds the printed text, groups it into labelled blocks
 ("Ingredients", "Warnings", "Composition table", ...), lets a person review and
