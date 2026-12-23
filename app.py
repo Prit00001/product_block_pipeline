@@ -464,6 +464,40 @@ def export_rows(directory, partial=False,batch=None):
 def export(request:Request):
     return annotation_response(export_rows(folder(request)))
 
+def workspace_keys():
+    """Every workspace folder on this server: a 32-character hex name."""
+    return sorted(d for d in DATA.iterdir()
+                  if d.is_dir() and len(d.name)==32 and all(c in '0123456789abcdef' for c in d.name))
+
+@app.get('/export-all')
+def export_everything():
+    # One file for every completed image in every workspace on this machine.
+    # Workspaces are keyed per browser, so this is the only way to get them all.
+    rows=[]
+    for directory in workspace_keys():
+        try:
+            rows.extend(export_rows(directory,partial=True))
+        except HTTPException as error:
+            if error.status_code!=404: raise
+    if not rows:
+        raise HTTPException(404,'No completed images to export')
+    return annotation_response(rows,'all-annotations.json')
+
+@app.get('/export-zip')
+def export_zip(request:Request,batch:str|None=None):
+    # A folder with one <image>.json per image, named after the picture (Amazon_1.jpg -> Amazon_1.json).
+    rows=export_rows(folder(request),partial=True,batch=batch)
+    buffer=io.BytesIO(); used=set()
+    with zipfile.ZipFile(buffer,'w',zipfile.ZIP_DEFLATED) as archive:
+        for _,info in sorted(rows,key=lambda row:(row[1]['name'],row[1]['id'])):
+            stem=Path(info['name']).stem; name=stem; n=2
+            while name in used: name=f'{stem} ({n})'; n+=1
+            used.add(name)
+            blocks=[{'box':b['box'],'text':b['text'],**({'poly':b['poly']} if b.get('poly') else {})} for b in info['blocks']]
+            archive.writestr(f'annotations/{name}.json',json.dumps({info['name']:blocks},ensure_ascii=False,indent=1))
+    return Response(buffer.getvalue(),media_type='application/zip',
+                    headers={'Content-Disposition':'attachment; filename="annotations.zip"','Cache-Control':'private, no-store'})
+
 def annotation_response(rows, filename="product-blocks.json"):
     with tempfile.NamedTemporaryFile(delete=False,suffix='.json') as tmp:
         destination=Path(tmp.name)
